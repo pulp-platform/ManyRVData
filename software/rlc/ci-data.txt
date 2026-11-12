@@ -1,0 +1,6 @@
+# Data headers of the RLC CI regressions (.gitlab-ci.yml), relative to software/rlc.
+# Without rlc_all=1, make generates only these RLC headers, and CMake checks that every
+# CI test in CMakeLists.txt uses one of them.
+multi_producer_single_consumer_double_linked_list/data/data_1_1350_10.h
+multi_producer_single_consumer_double_linked_list/data/data_1_1350_4.h
+multi_producer_single_consumer_double_linked_list/data/data_1_1350_100_p1c3.h

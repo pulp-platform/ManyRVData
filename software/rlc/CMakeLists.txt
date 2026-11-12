@@ -62,6 +62,20 @@ add_rlc_ul(multi_producer_single_consumer_double_linked_list
 target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_producer_single_consumer_double_linked_list_P1_C3_ul_ci PUBLIC
     RLC_UL_SDUS=256)
 
+# Without RLC_ALL, make generates only the data headers listed in ci-data.txt, so every test
+# defined above (the CI block) must use one of them.
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/ci-data.txt RLC_CI_DATA REGEX "^[^#]")
+get_directory_property(ci_targets BUILDSYSTEM_TARGETS)
+foreach(ci_target ${ci_targets})
+  get_target_property(ci_defs ${ci_target} COMPILE_DEFINITIONS)
+  if ("${ci_defs}" MATCHES "DATAHEADER=\"([^\"]*)\"")
+    set(ci_header multi_producer_single_consumer_double_linked_list/${CMAKE_MATCH_1})
+    if (NOT ci_header IN_LIST RLC_CI_DATA)
+      message(FATAL_ERROR "RLC CI test ${ci_target} uses ${ci_header}, which is missing from ci-data.txt")
+    endif()
+  endif()
+endforeach()
+
 # The other RLC tests are only built with RLC_ALL (make sw rlc_all=1).
 if (NOT RLC_ALL)
   return()

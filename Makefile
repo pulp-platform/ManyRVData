@@ -470,8 +470,17 @@ $(BANDWIDTH_DATA): $(TESTS_DIR)/bandwidth/script/data.json \
                    $(TESTS_DIR)/bandwidth/script/gen_data.py
 	$(PYTHON) $(TESTS_DIR)/bandwidth/script/gen_data.py -c $<
 
+# Without rlc_all=1, only the RLC headers listed in software/rlc/ci-data.txt are generated
+RLC_CI_DATA := $(addprefix $(SOFTWARE_DIR)/rlc/, \
+                 $(shell grep -v -e '^[[:space:]]*\#' $(SOFTWARE_DIR)/rlc/ci-data.txt))
+ifeq ($(rlc_all),1)
+GEN_DATA := $(ALL_GEN_DATA)
+else
+GEN_DATA := $(filter-out $(SOFTWARE_DIR)/rlc/%,$(ALL_GEN_DATA)) $(RLC_CI_DATA)
+endif
+
 .PHONY: gen-data
-gen-data: $(ALL_GEN_DATA)
+gen-data: $(GEN_DATA)
 
 # Clean targets, used to delete generated files
 .PHONY: clean.data
