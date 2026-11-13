@@ -1064,6 +1064,7 @@ module cachepool_tile
     cachepool_cache_ctrl #(
       // Core
       .NumPorts         (NrTCDMPortsPerCore ),
+      .NumBypassPorts   (NumScalarPerCC     ),
       .CoalExtFactor    (EffectiveCoalFactor),
       .AddrWidth        (L1AddrWidth        ),
       .WordWidth        (DataWidth          ),

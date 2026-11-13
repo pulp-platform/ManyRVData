@@ -494,7 +494,8 @@ package cachepool_pkg;
                                                (L1FoldWayGroup != 0) ? L1FoldWayGroup :
                                                (L1AssoPerCtrl >= 4)  ? 4 : 2;
   localparam int unsigned L1CoalDataWidth    = L1LineWidth / L1PartSplit;
-  localparam int unsigned L1CoalPorts        = (NrTCDMPortsPerCore - 1)
+  // The scalar ports (one per hart) bypass the coalescer
+  localparam int unsigned L1CoalPorts        = (NrTCDMPortsPerCore - NumScalarPerCC)
                                              * (L1SkewedFolded ? 1 : L1CoalFactor);
   localparam int unsigned L1PartIdxWidth     = (L1PartSplit > 1) ? $clog2(L1PartSplit) : 1;
   // part_idx + id + bypass_coalescer + per port {hitmap, ofsts, infos}

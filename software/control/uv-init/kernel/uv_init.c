@@ -122,13 +122,23 @@ static inline void uv_rows1(int32_t *out, int32_t *aux, const int32_t *a,
   UV_EPILOGUE("v0", out + r * P + p, aux + r * P + p);
 }
 
+// e32 elements of one LMUL-4 register group. A dual-thread Spatz halves it while its lock is free,
+// so uv_set_vlmax reads it in the mode the products run in.
+static unsigned int uv_vlmax = UV_VLMAX;
+
+void uv_set_vlmax(void) {
+  unsigned int vl;
+  asm volatile("vsetvli %0, %1, e32, m4, ta, ma" : "=r"(vl) : "r"(4 * UV_VLMAX));
+  uv_vlmax = vl;
+}
+
 void uv_matmul(int32_t *out, int32_t *aux, const int32_t *a, const int32_t *b,
                const int32_t *bias, unsigned int bias_stride, unsigned int r0,
                unsigned int r1, unsigned int c0, unsigned int c1,
                unsigned int K, unsigned int lda, unsigned int P, int mode) {
   for (unsigned int p = c0; p < c1;) {
     // Always an explicit AVL that fits one LMUL-4 group (see spatz quirks)
-    unsigned int avl = c1 - p < UV_VLMAX ? c1 - p : UV_VLMAX;
+    unsigned int avl = c1 - p < uv_vlmax ? c1 - p : uv_vlmax;
     unsigned int vl;
     asm volatile("vsetvli %0, %1, e32, m4, ta, ma" : "=r"(vl) : "r"(avl));
     unsigned int r = r0;

@@ -93,6 +93,9 @@ num_scalar_per_core ?= 2
 # Dual-scalar builds default to more concurrent barrier slots
 num_barrier_slots ?= 4
 
+# Turn on dual thread support
+spatz_dual_thread ?= 1
+
 
 #####################
 ##  L2 Main Memory ##

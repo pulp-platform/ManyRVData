@@ -135,10 +135,13 @@ int main() {
   if (hid == 0) {
     printf("*** Spatz dual-thread FP test (dual thread %s) ***\n",
            SNRT_SPATZ_DUAL_THREAD ? "on" : "off");
-    for (uint32_t i = 0; i < BUF_ELEMS; i++) src[i] = (float)(i + 1);
+    for (uint32_t i = 0; i < BUF_ELEMS; i++)
+      src[i] = (float)(i + 1);
+
     for (uint32_t h = 0; h < 2; h++) {
       offset[h] = 0.5f + (float)h;
-      for (uint32_t it = 0; it < ITERS; it++) scale[h][it] = (float)(2 + it + 8 * h);
+      for (uint32_t it = 0; it < ITERS; it++)
+        scale[h][it] = (float)(2 + it + 8 * h);
     }
     snrt_fence();
   }
