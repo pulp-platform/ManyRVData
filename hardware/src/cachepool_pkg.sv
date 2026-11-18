@@ -53,6 +53,9 @@ package cachepool_pkg;
   // Spatz lock is free
   localparam bit SpatzDualThread = `ifdef SPATZ_DUAL_THREAD `SPATZ_DUAL_THREAD `else 0 `endif;
 
+  // Depth of each hart's offload request FIFO (cachepool_acc_cut)
+  localparam int unsigned SpatzOffloadDepth = `ifdef SPATZ_OFFLOAD_DEPTH `SPATZ_OFFLOAD_DEPTH `else 2 `endif;
+
   // Total hart count (NumCC CC-slots x NumScalarPerCC harts each) -- use for
   // per-hart addressing; use NumCC for CC/Spatz-slot units (tile/group size).
   localparam int unsigned NumCores = NumCC * NumScalarPerCC;

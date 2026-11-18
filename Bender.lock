@@ -109,7 +109,7 @@ packages:
     - obi
     - register_interface
   insitu-cache:
-    revision: b13ad64aff297ca3cb14149337356f9c721dde21
+    revision: d30334087dee52f8e39d505738c3c36c92e3b0d6
     version: null
     source:
       Git: https://github.com/pulp-platform/Insitu-Cache.git

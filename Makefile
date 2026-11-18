@@ -371,6 +371,7 @@ CACHEPOOL_DEFS += -DSPATZ_MAX_TRANS=$(spatz_max_trans)
 CACHEPOOL_DEFS += -DSNITCH_MAX_TRANS=$(snitch_max_trans)
 CACHEPOOL_DEFS += -DNUM_SCALAR_PER_CC=$(num_scalar_per_core)
 CACHEPOOL_DEFS += -DSPATZ_DUAL_THREAD=$(spatz_dual_thread)
+CACHEPOOL_DEFS += -DSPATZ_OFFLOAD_DEPTH=$(spatz_offload_depth)
 ifeq ($(num_scalar_per_core),2)
 CACHEPOOL_DEFS += -DCACHEPOOL_DUAL_CC
 endif

@@ -8,17 +8,20 @@
 `include "common_cells/registers.svh"
 
 /// style-waive: COMMENT_BLOCK: function description
-/// Register cut on the Snitch -> Spatz offload request. A spill register takes the request, so
-/// Snitch completes its handshake before Spatz decodes it. The issue response then no longer
+/// Register cut on the Snitch -> Spatz offload request. A FIFO of Depth entries takes the request,
+/// so Snitch completes its handshake before Spatz decodes it. The issue response then no longer
 /// belongs to Snitch's handshake, so the fields Snitch reads there are adjusted:
 ///   - loadstore: Spatz memory ops are counted here at Spatz's handshake. Snitch's own counter is
 ///     held at 0 and its fences wait on st_rsp_done, which also covers this count.
 ///   - isfloat:   also set while a request is buffered.
+/// Depth 2 behaves like a spill register (one cycle latency, full throughput).
 module cachepool_acc_cut #(
   parameter type         acc_issue_req_t = logic,
   parameter type         acc_issue_rsp_t = logic,
   /// Pass everything through unchanged
   parameter bit          Bypass          = 1'b0,
+  /// FIFO entries; at least 2 for full throughput
+  parameter int unsigned Depth           = 2,
   /// Spatz memory-op counter width; offloads are held while it is saturated (as acc_mem_stall)
   parameter int unsigned MemCntWidth     = 3
 ) (
@@ -55,22 +58,30 @@ module cachepool_acc_cut #(
     assign pending_o                 = 1'b0;
   end else begin : gen_cut
     logic                   buf_valid, buf_ready;
+    logic                   buf_full, buf_empty;
     logic                   spatz_fire, mem_cnt_full;
     logic [MemCntWidth-1:0] mem_cnt_d, mem_cnt_q;
 
-    spill_register #(
-      .T      ( acc_issue_req_t ),
-      .Bypass ( 1'b0            )
-    ) i_req_cut (
+    fifo_v3 #(
+      .FALL_THROUGH ( 1'b0            ),
+      .DEPTH        ( Depth           ),
+      .dtype        ( acc_issue_req_t )
+    ) i_req_fifo (
       .clk_i,
       .rst_ni,
-      .valid_i ( snitch_qvalid_i ),
-      .ready_o ( snitch_qready_o ),
-      .data_i  ( snitch_qreq_i   ),
-      .valid_o ( buf_valid       ),
-      .ready_i ( buf_ready       ),
-      .data_o  ( spatz_qreq_o    )
+      .flush_i    ( 1'b0                        ),
+      .testmode_i ( 1'b0                        ),
+      .full_o     ( buf_full                    ),
+      .empty_o    ( buf_empty                   ),
+      .usage_o    (                             ),
+      .data_i     ( snitch_qreq_i               ),
+      .push_i     ( snitch_qvalid_i & ~buf_full ),
+      .data_o     ( spatz_qreq_o                ),
+      .pop_i      ( buf_valid & buf_ready       )
     );
+
+    assign snitch_qready_o = ~buf_full;
+    assign buf_valid       = ~buf_empty;
 
     assign mem_cnt_full   = &mem_cnt_q;
     assign spatz_qvalid_o = buf_valid & ~mem_cnt_full;
@@ -110,5 +121,6 @@ module cachepool_acc_cut #(
   end
 
   `ASSERT_INIT(MemCntWidthValid, MemCntWidth >= 1)
+  `ASSERT_INIT(DepthValid, Bypass || Depth >= 2)
 
 endmodule

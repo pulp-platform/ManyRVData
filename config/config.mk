@@ -123,6 +123,9 @@ num_scalar_per_core ?= 1
 # VRF is split between the two harts, each getting half-length vector registers
 spatz_dual_thread ?= 0
 
+# Depth of each hart's offload request FIFO in front of Spatz (>= 2)
+spatz_offload_depth ?= 2
+
 # Number of independent hardware barrier slots
 num_barrier_slots ?= 2
 

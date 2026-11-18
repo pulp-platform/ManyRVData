@@ -275,9 +275,10 @@ module cachepool_cc_dual
     };
 
     cachepool_acc_cut #(
-      .acc_issue_req_t ( acc_req_mode_t      ),
-      .acc_issue_rsp_t ( acc_issue_rsp_t     ),
-      .Bypass          ( !RegisterOffloadReq )
+      .acc_issue_req_t ( acc_req_mode_t                   ),
+      .acc_issue_rsp_t ( acc_issue_rsp_t                  ),
+      .Bypass          ( !RegisterOffloadReq              ),
+      .Depth           ( cachepool_pkg::SpatzOffloadDepth )
     ) i_acc_cut (
       .clk_i,
       .rst_ni,

@@ -96,6 +96,9 @@ num_barrier_slots ?= 4
 # Turn on dual thread support
 spatz_dual_thread ?= 1
 
+# Deeper offload FIFO per hart, so each thread keeps instructions for the Spatz issue picker
+spatz_offload_depth ?= 8
+
 
 #####################
 ##  L2 Main Memory ##
