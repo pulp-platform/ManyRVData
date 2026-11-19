@@ -125,7 +125,7 @@ static inline float reduce_two_level(float acc, const uint32_t cid,
     for (uint32_t i = 1; i < red_group && (cid + i) < num_cores; ++i)
       acc += dotp_part[cid + i];
     dotp_part[cid] = acc;
-    snrt_fence_snitch();
+    snrt_fence();
   }
 
   snrt_cluster_host0_barrier(SNRT_HOST_BARRIER_SLOT);
@@ -234,7 +234,7 @@ int main() {
 
       // Every core has its partial: the end of the part that scales with M
       dotp_part[cid] = acc;
-      snrt_fence_snitch();
+      snrt_fence();
       snrt_cluster_host0_barrier(SNRT_HOST_BARRIER_SLOT);
       const uint32_t part = benchmark_get_cycle() - timer;
 
