@@ -22,11 +22,20 @@
 /// With a dual-thread Spatz (DualThread), Spatz tags responses and memory completions with
 /// their thread (host): Free mode is then a plain round-robin without the one-outstanding
 /// guard, responses and completions are routed by thread, and st_rsp_done goes to both hosts.
+/// Its Free-mode thread picker (PickerMode): round-robin, weighted round-robin (Weight0/1 grants
+/// per turn), or unit-aware: only a head whose unit (VLSU or VFU) can take it right away is
+/// offered, so a head waiting for a busy unit stays in its own queue instead of blocking Spatz's
+/// request buffer for the other thread; weighted round-robin between the offered heads.
 module acc_mux #(
   parameter type acc_issue_req_t = logic,
   parameter type acc_issue_rsp_t = logic,
   parameter type acc_rsp_t       = logic,
-  parameter bit  DualThread      = 1'b0
+  parameter bit  DualThread      = 1'b0,
+  /// Free-mode thread picker with DualThread
+  parameter cachepool_pkg::spatz_picker_e PickerMode = cachepool_pkg::PickerRoundRobin,
+  /// Weighted round-robin: grants per turn of host 0 / host 1 (1 to 15)
+  parameter int unsigned Weight0    = 1,
+  parameter int unsigned Weight1    = 1
 ) (
   input  logic            clk_i,
   input  logic            rst_ni,
@@ -40,6 +49,8 @@ module acc_mux #(
   input  acc_issue_req_t [1:0] acc_snitch_req_i,
   output acc_issue_rsp_t [1:0] acc_snitch_rsp_o,
   input  logic            [1:0] acc_snitch_qvalid_i,
+  // The offered head of each host is a vector load/store
+  input  logic            [1:0] acc_snitch_is_vlsu_i,
   output logic            [1:0] acc_snitch_qready_o,
   output acc_rsp_t        [1:0] acc_snitch_prsp_o,
   output logic            [1:0] acc_snitch_pvalid_o,
@@ -50,6 +61,9 @@ module acc_mux #(
   input  acc_issue_rsp_t  spatz_issue_rsp_i,
   output logic            spatz_issue_valid_o,
   input  logic            spatz_issue_ready_i,
+  // A new VLSU / VFU instruction would be accepted by its unit right away
+  input  logic            spatz_vlsu_ready_i,
+  input  logic            spatz_vfu_ready_i,
   input  acc_rsp_t        spatz_rsp_i,
   input  logic            spatz_rsp_valid_i,
   output logic            spatz_rsp_ready_o,
@@ -113,24 +127,69 @@ module acc_mux #(
                       acc_snitch_qvalid_i : 2'b00;
   assign free_gnt_i = spatz_issue_ready_i;
 
-  rr_arb_tree #(
-    .NumIn     (2              ),
-    .DataType  (acc_issue_req_t),
-    .AxiVldRdy (1'b1           ),
-    .LockIn    (1'b1           )
-  ) i_free_arb (
-    .clk_i,
-    .rst_ni,
-    .flush_i (1'b0            ),
-    .rr_i    ('0              ),
-    .req_i   (free_req_i      ),
-    .gnt_o   (free_gnt_o      ),
-    .data_i  (acc_snitch_req_i),
-    .req_o   (free_req_o      ),
-    .gnt_i   (free_gnt_i      ),
-    .data_o  (free_data_o     ),
-    .idx_o   (free_winner     )
-  );
+  if (DualThread && (PickerMode != cachepool_pkg::PickerRoundRobin)) begin : gen_picker
+    // Weighted round-robin: the preferred host keeps the turn for its weight in grants, or until
+    // it has nothing to offer while the other host has. Chosen fresh every cycle.
+    logic [1:0] eligible;
+    logic       pref_d, pref_q;
+    logic [3:0] cred_d, cred_q, cred_cur;
+    logic [1:0][3:0] weight;
+
+    assign weight = {4'(Weight1), 4'(Weight0)};
+
+    // Unit-aware: a head is offered only while its unit (VLSU, else VFU) can take it
+    for (genvar h = 0; h < 2; h++) begin : gen_eligible
+      assign eligible[h] = free_req_i[h] &
+                           ((PickerMode != cachepool_pkg::PickerUnitAware) ||
+                            (acc_snitch_is_vlsu_i[h] ? spatz_vlsu_ready_i : spatz_vfu_ready_i));
+    end
+
+    assign free_req_o  = |eligible;
+    assign free_winner = eligible[pref_q] ? pref_q : ~pref_q;
+    assign free_data_o = acc_snitch_req_i[free_winner];
+    assign free_gnt_o  = {2{free_gnt_i}} & eligible & {free_winner, ~free_winner};
+
+    // Grants left in the winner's turn, counting this one
+    assign cred_cur = (free_winner == pref_q) ? cred_q : weight[free_winner];
+
+    always_comb begin
+      pref_d = pref_q;
+      cred_d = cred_q;
+      if (free_req_o && free_gnt_i) begin
+        if (cred_cur <= 4'd1) begin
+          pref_d = ~free_winner;
+          cred_d = weight[~free_winner];
+        end else begin
+          pref_d = free_winner;
+          cred_d = cred_cur - 4'd1;
+        end
+      end
+    end
+
+    `FF(pref_q, pref_d, 1'b0, clk_i, rst_ni)
+    `FF(cred_q, cred_d, 4'(Weight0), clk_i, rst_ni)
+
+    `ASSERT_INIT(WeightValid, (Weight0 >= 1) && (Weight0 <= 15) && (Weight1 >= 1) && (Weight1 <= 15))
+  end else begin : gen_rr_arb
+    rr_arb_tree #(
+      .NumIn     (2              ),
+      .DataType  (acc_issue_req_t),
+      .AxiVldRdy (1'b1           ),
+      .LockIn    (1'b1           )
+    ) i_free_arb (
+      .clk_i,
+      .rst_ni,
+      .flush_i (1'b0            ),
+      .rr_i    ('0              ),
+      .req_i   (free_req_i      ),
+      .gnt_o   (free_gnt_o      ),
+      .data_i  (acc_snitch_req_i),
+      .req_o   (free_req_o      ),
+      .gnt_i   (free_gnt_i      ),
+      .data_o  (free_data_o     ),
+      .idx_o   (free_winner     )
+    );
+  end
 
   // Only track requests with a real completion coming: non-writeback ops never produce a later acc_rsp_t.
   // Unused with a dual-thread Spatz, whose responses carry their thread.

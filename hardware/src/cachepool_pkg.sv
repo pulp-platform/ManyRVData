@@ -56,6 +56,19 @@ package cachepool_pkg;
   // Depth of each hart's offload request FIFO (cachepool_acc_cut)
   localparam int unsigned SpatzOffloadDepth = `ifdef SPATZ_OFFLOAD_DEPTH `SPATZ_OFFLOAD_DEPTH `else 2 `endif;
 
+  // Free-mode thread picker of a dual-thread Spatz (acc_mux), `spatz_picker` in the config
+  typedef enum int unsigned {
+    PickerRoundRobin = 0,
+    PickerWeighted   = 1,
+    PickerUnitAware  = 2
+  } spatz_picker_e;
+
+  localparam spatz_picker_e SpatzPicker =
+    spatz_picker_e'(`ifdef SPATZ_PICKER `SPATZ_PICKER `else PickerRoundRobin `endif);
+  // Weighted round-robin: grants per turn of thread 0 / 1
+  localparam int unsigned SpatzWrrWeight0 = `ifdef SPATZ_WRR_WEIGHT0 `SPATZ_WRR_WEIGHT0 `else 1 `endif;
+  localparam int unsigned SpatzWrrWeight1 = `ifdef SPATZ_WRR_WEIGHT1 `SPATZ_WRR_WEIGHT1 `else 1 `endif;
+
   // Total hart count (NumCC CC-slots x NumScalarPerCC harts each) -- use for
   // per-hart addressing; use NumCC for CC/Spatz-slot units (tile/group size).
   localparam int unsigned NumCores = NumCC * NumScalarPerCC;

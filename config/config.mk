@@ -126,6 +126,15 @@ spatz_dual_thread ?= 0
 # Depth of each hart's offload request FIFO in front of Spatz (>= 2)
 spatz_offload_depth ?= 2
 
+# Thread picker of a dual-thread Spatz in Free mode:
+#   round-robin: alternate between the threads
+#   weighted:    weighted round-robin (spatz_wrr_weight0/1 grants per turn)
+#   unit-aware:  offer only a thread whose next instruction's unit can take it, weighted round-robin
+spatz_picker ?= round-robin
+# Weighted round-robin: grants per turn of thread 0 / thread 1 (1 to 15)
+spatz_wrr_weight0 ?= 1
+spatz_wrr_weight1 ?= 1
+
 # Number of independent hardware barrier slots
 num_barrier_slots ?= 2
 

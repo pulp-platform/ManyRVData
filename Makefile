@@ -372,6 +372,10 @@ CACHEPOOL_DEFS += -DSNITCH_MAX_TRANS=$(snitch_max_trans)
 CACHEPOOL_DEFS += -DNUM_SCALAR_PER_CC=$(num_scalar_per_core)
 CACHEPOOL_DEFS += -DSPATZ_DUAL_THREAD=$(spatz_dual_thread)
 CACHEPOOL_DEFS += -DSPATZ_OFFLOAD_DEPTH=$(spatz_offload_depth)
+SPATZ_PICKER_ID := $(if $(filter round-robin,$(spatz_picker)),0,$(if $(filter weighted,$(spatz_picker)),1,$(if $(filter unit-aware,$(spatz_picker)),2,$(error spatz_picker must be round-robin, weighted or unit-aware, got '$(spatz_picker)'))))
+CACHEPOOL_DEFS += -DSPATZ_PICKER=$(SPATZ_PICKER_ID)
+CACHEPOOL_DEFS += -DSPATZ_WRR_WEIGHT0=$(spatz_wrr_weight0)
+CACHEPOOL_DEFS += -DSPATZ_WRR_WEIGHT1=$(spatz_wrr_weight1)
 ifeq ($(num_scalar_per_core),2)
 CACHEPOOL_DEFS += -DCACHEPOOL_DUAL_CC
 endif

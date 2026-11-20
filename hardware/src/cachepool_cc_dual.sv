@@ -155,6 +155,8 @@ module cachepool_cc_dual
   logic           [1:0] mux_acc_qvalid, mux_acc_qready;
   acc_rsp_t       [1:0] mux_acc_prsp;
   logic           [1:0] mux_acc_pvalid, mux_acc_pready;
+  // The head offered to acc_mux is a vector load/store (for the thread picker)
+  logic           [1:0] mux_acc_is_vlsu;
   dreq_t          [1:0] fp_lsu_req_h;
   drsp_t          [1:0] fp_lsu_rsp_h;
   logic           [1:0] fp_lsu_fin_h, fp_lsu_str_fin_h;
@@ -172,6 +174,8 @@ module cachepool_cc_dual
   // Thread of the finished VLSU instruction, and of the Spatz response
   logic       spatz_mem_fin_thid;
   logic       spatz_rsp_thid;
+  // A new VLSU / VFU instruction would be accepted by its unit right away
+  logic       spatz_vlsu_ready, spatz_vfu_ready;
 
   logic [1:0][1:0] acc_mem_finished_h;
   logic [1:0][1:0] acc_mem_str_finished_h;
@@ -360,6 +364,7 @@ module cachepool_cc_dual
         .issue_valid_o            ( mux_acc_qvalid[h]            ),
         .issue_ready_i            ( mux_acc_qready[h]            ),
         .issue_rsp_i              ( mux_acc_rsp[h]               ),
+        .issue_is_vlsu_o          ( mux_acc_is_vlsu[h]           ),
         .resp_i                   ( mux_acc_prsp[h]              ),
         .resp_valid_i             ( mux_acc_pvalid[h]            ),
         .resp_ready_o             ( mux_acc_pready[h]            ),
@@ -380,6 +385,7 @@ module cachepool_cc_dual
       assign acc_snitch_prsp[h]   = mux_acc_prsp[h];
       assign acc_snitch_pvalid[h] = mux_acc_pvalid[h];
       assign mux_acc_pready[h]    = acc_snitch_pready[h];
+      assign mux_acc_is_vlsu[h]   = 1'b0;
       assign fp_lsu_req_h[h]      = '0;
       assign fp_lsu_fin_h[h]      = 1'b0;
       assign fp_lsu_str_fin_h[h]  = 1'b0;
@@ -464,7 +470,10 @@ module cachepool_cc_dual
     .acc_issue_req_t (acc_req_mode_t                ),
     .acc_issue_rsp_t (acc_issue_rsp_t               ),
     .acc_rsp_t       (acc_rsp_t                     ),
-    .DualThread      (cachepool_pkg::SpatzDualThread)
+    .DualThread      (cachepool_pkg::SpatzDualThread),
+    .PickerMode      (cachepool_pkg::SpatzPicker    ),
+    .Weight0         (cachepool_pkg::SpatzWrrWeight0),
+    .Weight1         (cachepool_pkg::SpatzWrrWeight1)
   ) i_acc_mux (
     .clk_i                   (clk_i                  ),
     .rst_ni                  (rst_ni                 ),
@@ -475,6 +484,7 @@ module cachepool_cc_dual
     .acc_snitch_req_i        (mux_acc_req            ),
     .acc_snitch_rsp_o        (mux_acc_rsp            ),
     .acc_snitch_qvalid_i     (mux_acc_qvalid         ),
+    .acc_snitch_is_vlsu_i    (mux_acc_is_vlsu        ),
     .acc_snitch_qready_o     (mux_acc_qready         ),
     .acc_snitch_prsp_o       (mux_acc_prsp           ),
     .acc_snitch_pvalid_o     (mux_acc_pvalid         ),
@@ -483,6 +493,8 @@ module cachepool_cc_dual
     .spatz_issue_rsp_i       (spatz_issue_rsp        ),
     .spatz_issue_valid_o     (spatz_issue_valid      ),
     .spatz_issue_ready_i     (spatz_issue_ready      ),
+    .spatz_vlsu_ready_i      (spatz_vlsu_ready       ),
+    .spatz_vfu_ready_i       (spatz_vfu_ready        ),
     .spatz_rsp_i             (spatz_rsp              ),
     .spatz_rsp_valid_i       (spatz_rsp_valid        ),
     .spatz_rsp_ready_o       (spatz_rsp_ready        ),
@@ -542,6 +554,8 @@ module cachepool_cc_dual
     .rsp_ready_i             (spatz_rsp_ready       ),
     .rsp_o                   (spatz_rsp             ),
     .rsp_thid_o              (spatz_rsp_thid        ),
+    .issue_vlsu_ready_o      (spatz_vlsu_ready      ),
+    .issue_vfu_ready_o       (spatz_vfu_ready       ),
     .spatz_mem_req_o         (spatz_mem_req         ),
     .spatz_mem_req_valid_o   (spatz_mem_req_valid   ),
     .spatz_mem_req_ready_i   (spatz_mem_req_ready   ),

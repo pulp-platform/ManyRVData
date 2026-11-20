@@ -99,6 +99,9 @@ spatz_dual_thread ?= 1
 # Deeper offload FIFO per hart, so each thread keeps instructions for the Spatz issue picker
 spatz_offload_depth ?= 8
 
+# Thread picker: prefer a thread whose next instruction's unit (VLSU / VFU) can take it
+spatz_picker ?= unit-aware
+
 
 #####################
 ##  L2 Main Memory ##
