@@ -242,11 +242,16 @@ static int check_const(uint32_t *ptr, uint32_t count, uint32_t value,
 // main
 // -----------------------------------------------------------------------------
 int main() {
-  const uint32_t num_cores = snrt_cluster_core_num();
+  // One slice per vector unit: in dual-scalar configs only the primary hart of each core
+  // complex moves data, the other hart only joins the barriers and flushes.
+  const uint32_t num_cores = snrt_cluster_vpu_num();
   const uint32_t num_tiles = snrt_cluster_tile_num();
-  const uint32_t cid       = snrt_cluster_core_idx();
-  const uint32_t num_cores_per_tile = num_cores / num_tiles;
-  // Failed checks, counted on core 0 (its return value is the test result)
+  const uint32_t cid       = snrt_cluster_vpu_idx();
+  const uint32_t num_cores_per_tile = snrt_cluster_vpu_per_tile();
+  const int      active    = snrt_cluster_is_primary();
+  // Prints and checks run on one hart
+  const int      lead      = active && (cid == 0);
+  // Failed checks, counted on the lead hart (hart 0, whose return value is the test result)
   int num_fails = 0;
 
   const uint32_t dim_core  = LOAD_STORE_TOTAL_ELEMS / num_cores;
@@ -264,7 +269,7 @@ int main() {
   uint32_t *c_ptr = gemm_C_dram + dim_core * cid;  // private, value 3
   uint32_t *d_ptr = gemm_D_dram + dim_core * cid;  // shared,  value 4
 
-  if (cid == 0) {
+  if (lead) {
     printf("*** CachePool partition + flush test ***\n");
     printf("Cores:%u  Tiles:%u  test_len:%u elems/core\n\n",
            num_cores, num_tiles, test_len);
@@ -285,7 +290,7 @@ int main() {
   //   part=4 (all-private)   : B->A, expect 2
 
 #if LS_PART1
-  if (cid == 0) printf("=== Part 1: Partitioning ===\n");
+  if (lead) printf("=== Part 1: Partitioning ===\n");
 
   static const uint32_t part_modes_4[]  = {0, 1, 2, 3, 4};
   static const uint32_t part_expect_4[] = {2, 3, 2, 3, 2};
@@ -315,7 +320,7 @@ int main() {
     part_names  = part_names_2;
     num_modes   = 3;
   } else {
-    if (cid == 0) {
+    if (lead) {
       printf("FATAL: CFG Error\n");
     }
     snrt_cluster_hw_barrier();
@@ -335,13 +340,14 @@ int main() {
     l1d_part(part);
 
     // All cores copy in parallel into their slice of gemm_A.
-    stream_copy_vec(a_ptr, src, test_len);
-  snrt_fence_spatz();
+    if (active)
+      stream_copy_vec(a_ptr, src, test_len);
+    snrt_fence_spatz();
     snrt_cluster_hw_barrier();
 
     l1d_cluster_flush();
 
-    if (cid == 0) {
+    if (lead) {
       uint32_t fail_idx, fail_val;
       int pass = check_const(gemm_A_dram, test_len, exp, &fail_idx, &fail_val);
       if (!pass)
@@ -375,7 +381,7 @@ int main() {
   //      before step 3); seeing 3 confirms the private banks were cold.
   //   Waveform: gemm_D should show no refill traffic after step 3.
 
-  if (cid == 0) printf("\n=== Part 2: Private flush isolation ===\n");
+  if (lead) printf("\n=== Part 2: Private flush isolation ===\n");
 
   l1d_xbar_config(local_offset);
   l1d_part(2);
@@ -383,21 +389,24 @@ int main() {
 
   // Step 2: populate private (gemm_A, value 2 from previous test) and shared
   // (gemm_D, value 4) into cache.
-  stream_load(a_ptr, test_len);
+  if (active)
+    stream_load(a_ptr, test_len);
   snrt_cluster_hw_barrier();
-  stream_load(d_ptr, test_len);
+  if (active)
+    stream_load(d_ptr, test_len);
   snrt_cluster_hw_barrier();
 
   // Step 3: flush private only.
   l1d_cluster_private_flush(all_tiles);
 
-  if (cid == 0) printf("Private flushed. Raising boundary...\n");
+  if (lead) printf("Private flushed. Raising boundary...\n");
 
   // Step 4: raise boundary -> gemm_A now shared.
   l1d_addr(BOUNDARY_HIGH);
 
   // Step 5: write value 3 into gemm_A via shared banks, flush to DRAM.
-  stream_copy_vec(a_ptr, c_ptr, test_len);
+  if (active)
+    stream_copy_vec(a_ptr, c_ptr, test_len);
   snrt_fence_spatz();
   snrt_cluster_hw_barrier();
   l1d_cluster_flush();
@@ -407,11 +416,12 @@ int main() {
   l1d_xbar_config(local_offset);
   l1d_part(2);
 
-  stream_load(a_ptr, test_len);
+  if (active)
+    stream_load(a_ptr, test_len);
   snrt_cluster_hw_barrier();
   l1d_cluster_flush();
 
-  if (cid == 0) {
+  if (lead) {
     uint32_t fail_idx, fail_val;
     // gemm_A must have been refetched from DRAM with the new value (3).
     int pass_a = check_const(gemm_A_dram, test_len, 3, &fail_idx, &fail_val);
@@ -446,28 +456,31 @@ int main() {
   //      Seeing 2 confirms shared banks were cold (not stale value 4).
   //   Waveform: gemm_A should show no refill traffic after step 3.
 
-  if (cid == 0) printf("\n=== Part 3: Shared flush isolation ===\n");
+  if (lead) printf("\n=== Part 3: Shared flush isolation ===\n");
 
   l1d_xbar_config(local_offset);
   l1d_part(2);
   l1d_addr(BOUNDARY_DEFAULT);
 
   // Step 2: populate private (gemm_A) and shared (gemm_D) into cache.
-  stream_load(a_ptr, test_len);
+  if (active)
+    stream_load(a_ptr, test_len);
   snrt_cluster_hw_barrier();
-  stream_load(d_ptr, test_len);
+  if (active)
+    stream_load(d_ptr, test_len);
   snrt_cluster_hw_barrier();
 
   // Step 3: flush shared only.
   l1d_cluster_shared_flush();
 
-  if (cid == 0) printf("Shared flushed. Lowering boundary...\n");
+  if (lead) printf("Shared flushed. Lowering boundary...\n");
 
   // Step 4: lower boundary -> gemm_D now private.
   l1d_addr(BOUNDARY_LOW);
 
   // Step 5: write value 2 into gemm_D via private banks, flush to DRAM.
-  stream_copy_vec(d_ptr, b_ptr, test_len);
+  if (active)
+    stream_copy_vec(d_ptr, b_ptr, test_len);
   snrt_fence_spatz();
   snrt_cluster_hw_barrier();
   l1d_cluster_private_flush(all_tiles);
@@ -477,11 +490,12 @@ int main() {
   l1d_xbar_config(local_offset);
   l1d_part(2);
 
-  stream_load(d_ptr, test_len);
+  if (active)
+    stream_load(d_ptr, test_len);
   snrt_cluster_hw_barrier();
   l1d_cluster_flush();
 
-  if (cid == 0) {
+  if (lead) {
     uint32_t fail_idx, fail_val;
     // gemm_D must have been refetched from DRAM with the new value (2).
     int pass_d = check_const(gemm_D_dram, test_len, 2, &fail_idx, &fail_val);
@@ -519,11 +533,12 @@ int main() {
   // local-tile field through all four values at both offsets, so no case here
   // degenerates into purely local accesses.
 
-  if (cid == 0) printf("\n=== Part 4a: Group folding, write/flush/verify ===\n");
+  if (lead) printf("\n=== Part 4a: Group folding, write/flush/verify ===\n");
 
   // Each core prepares its own source pattern once; the cases then copy it.
   uint32_t *src = fold_src + cid * SRC_ELEMS_PER_CORE;
-  fold_src_init(src, cid << 20);
+  if (active)
+    fold_src_init(src, cid << 20);
   snrt_cluster_hw_barrier();
 
   l1d_addr(BOUNDARY_DEFAULT);
@@ -550,21 +565,25 @@ int main() {
     l1d_xbar_config(cases[ci].off);
     l1d_part_folded(part, fold_modes[f]);
 
-    copy_blocks(a_ptr, src);
-    if (part != num_cores_per_tile) {
-      copy_blocks(d_ptr, src);
+    if (active) {
+      copy_blocks(a_ptr, src);
+      if (part != num_cores_per_tile) {
+        copy_blocks(d_ptr, src);
+      }
     }
     snrt_cluster_hw_barrier();
     l1d_cluster_flush();
 
-    int err = check_blocks(a_ptr, src);
-    if (part != num_cores_per_tile) {
-      err += check_blocks(d_ptr, src);
+    if (active) {
+      int err = check_blocks(a_ptr, src);
+      if (part != num_cores_per_tile) {
+        err += check_blocks(d_ptr, src);
+      }
+      error_cnt[cid] = err;
     }
-    error_cnt[cid] = err;
     snrt_cluster_hw_barrier();
 
-    if (cid == 0) {
+    if (lead) {
       int total = 0;
       for (uint32_t c = 0; c < num_cores; c++) {
         total += error_cnt[c];
@@ -587,13 +606,13 @@ int main() {
   // So the expected result differs per mode, which is what makes this a real
   // discriminator rather than a check that passes regardless.
 
-  if (cid == 0) printf("\n=== Part 4b: Intra-group visibility ===\n");
+  if (lead) printf("\n=== Part 4b: Intra-group visibility ===\n");
 
   const uint32_t cores_per_group = num_cores / snrt_cluster_group_num();
   const uint32_t grp             = cid / cores_per_group;
   const uint32_t cid_in_grp      = cid % cores_per_group;
-  const int is_writer = (cid_in_grp == 0);
-  const int is_reader = (cid_in_grp == num_cores_per_tile);  // first core, 2nd tile
+  const int is_writer = active && (cid_in_grp == 0);
+  const int is_reader = active && (cid_in_grp == num_cores_per_tile);  // first core, 2nd tile
 
   for (uint32_t f = 0; f < 2; f++) {
     // Two distinct patterns staged in this core's source area halves.
@@ -619,13 +638,14 @@ int main() {
     snrt_cluster_hw_barrier();
 
     // Reader looks for NEW. Folded it should see it; unfolded it should not.
-    error_cnt[cid] = 0;
+    if (active)
+      error_cnt[cid] = 0;
     if (is_reader) {
       error_cnt[cid] = check_blocks(region, new_src);
     }
     snrt_cluster_hw_barrier();
 
-    if (cid == 0) {
+    if (lead) {
       int seen = 0, missed = 0;
       for (uint32_t c = 0; c < num_cores; c++) {
         if ((c % cores_per_group) == num_cores_per_tile) {
@@ -651,7 +671,7 @@ int main() {
   l1d_xbar_config(local_offset);
   l1d_part(num_cores_per_tile);
 
-  if (cid == 0) printf("\n*** All tests complete ***\n");
+  if (lead) printf("\n*** All tests complete ***\n");
 
   return num_fails ? -1 : 0;
 }

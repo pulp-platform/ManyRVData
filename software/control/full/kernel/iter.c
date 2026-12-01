@@ -34,12 +34,71 @@
 #include "../../gain-select/kernel/gain_select.c"
 #include "../../power-update/kernel/power_update.c"
 
-static inline unsigned int it_vl(unsigned int n) {
-  unsigned int avl = n < UV_VLMAX ? n : UV_VLMAX;
+// e32 elements of one LMUL-4 register group in the mode the kernels run in: a dual-thread Spatz
+// halves it while its lock is free. it_set_vlmax reads it once the mode is set. A row of N
+// columns is processed in strips of it_vlmax columns.
+static unsigned int it_vlmax = UV_VLMAX;
+
+void it_set_vlmax(void) {
+  unsigned int vl;
+  asm volatile("vsetvli %0, %1, e32, m4, ta, ma" : "=r"(vl) : "r"(4 * UV_VLMAX));
+  it_vlmax = vl;
+}
+
+// The helpers below take it_vlmax as vlm, a local copy every function reads once at entry
+// (IT_VLM): the inline asm clobbers memory, so a global would be reloaded before every vsetvli.
+#define IT_VLM const unsigned int vlm = it_vlmax
+
+static inline unsigned int it_vl_m(unsigned int n, unsigned int vlm) {
+  unsigned int avl = n < vlm ? n : vlm;
   unsigned int vl;
   asm volatile("vsetvli %0, %1, e32, m4, ta, ma" : "=r"(vl) : "r"(avl));
   return vl;
 }
+#define it_vl(n) it_vl_m((n), vlm)
+
+// Columns of the strip starting at column p of a row of n
+static inline unsigned int it_strip_m(unsigned int n, unsigned int p, unsigned int vlm) {
+  return n - p < vlm ? n - p : vlm;
+}
+#define it_strip(n, p) it_strip_m((n), (p), vlm)
+
+// Strips in a row of n columns
+static inline unsigned int it_strips_m(unsigned int n, unsigned int vlm) {
+  unsigned int ns = 0;
+  for (unsigned int p = 0; p < n; p += vlm)
+    ++ns;
+  return ns;
+}
+#define it_strips(n) it_strips_m((n), vlm)
+
+// IT_SPROF 1: cycles of the scalar parts of the hot iterations, per core, split by iterations
+// with and without an update pass (it_sp_pass) and by whether the core owns the winner
+// (it_sp_own); counted while it_sp_on. main.c sets the flags and times its own parts.
+#ifndef IT_SPROF
+#define IT_SPROF 0
+#endif
+enum { SP_MERGE, SP_PUSUM, SP_PUDIV, SP_BOOK, SP_FENCE, SP_SCAN, SP_PUB, SP_NUM };
+#if IT_SPROF
+static unsigned int it_sp[2][2][16][SP_NUM] __attribute__((section(".data")));
+static volatile int it_sp_on[16], it_sp_own[16], it_sp_pass[16]
+    __attribute__((section(".data")));
+#define SP_BEGIN(t) const unsigned int t = benchmark_get_cycle()
+#define SP_END(t, ph)                                                          \
+  do {                                                                         \
+    const unsigned int c_ = snrt_cluster_vpu_idx();                            \
+    if (it_sp_on[c_])                                                          \
+      it_sp[it_sp_pass[c_]][it_sp_own[c_]][c_][ph] +=                          \
+          benchmark_get_cycle() - (t);                                         \
+  } while (0)
+#else
+#define SP_BEGIN(t)                                                            \
+  do {                                                                         \
+  } while (0)
+#define SP_END(t, ph)                                                          \
+  do {                                                                         \
+  } while (0)
+#endif
 
 static inline unsigned int it_up4(unsigned int n) { return (n + 3) & ~3u; }
 
@@ -69,6 +128,7 @@ static inline unsigned int it_up4(unsigned int n) { return (n + 3) & ~3u; }
 // independent, so IT_SCAN of them are kept in flight.
 #define IT_SCAN 8
 static inline int it_flag_scan(const int32_t *trk, unsigned int n) {
+  SP_BEGIN(spt);
   const volatile int32_t *t = trk;
   int flag = 0;
   unsigned int k = 0;
@@ -83,11 +143,13 @@ static inline int it_flag_scan(const int32_t *trk, unsigned int n) {
   }
   for (; k < n; ++k)
     flag |= t[k] > IT_MARGIN;
+  SP_END(spt, SP_SCAN);
   return flag;
 }
 
 // R2[w] = 1 - R2[w]; one core, after every core has read the old row
 void it_flip_r2(int32_t *R2, unsigned int w, unsigned int N) {
+  IT_VLM;
   int32_t *r2w = R2 + w * N;
   for (unsigned int p = 0; p < N;) {
     const unsigned int vl = it_vl(N - p);
@@ -128,6 +190,7 @@ void it_flip_r2(int32_t *R2, unsigned int w, unsigned int N) {
 // Max of the first n elements of v0 with vredmax (v0 is its own start
 // value); v4 is scratch, tmp one word
 static inline int32_t it_red_max(unsigned int n, int32_t *tmp) {
+  IT_VLM;
   it_vl(n);
   asm volatile("vredmax.vs v4, v0, v0");
   if (IT_RED_VMV) {
@@ -141,13 +204,14 @@ static inline int32_t it_red_max(unsigned int n, int32_t *tmp) {
   return *(const volatile int32_t *)tmp;
 }
 
-// Max of the first n elements of v0 (n a multiple of 4, 4 <= n <= UV_VLMAX),
+// Max of the first n elements of v0 (n a multiple of 4, 4 <= n <= it_vlmax),
 // through tmp (four words); v4 is scratch. Halving steps of multiples of 4
 // down to four lanes, then a scalar max. The slide runs at vl = n, so its
 // whole source is below vl; vslidedown reads ahead of the element it writes
 // and must not chain on its producer (prevent_chaining in
 // spatz_controller.sv).
 static inline int32_t it_tree_max(unsigned int n, int32_t *tmp) {
+  IT_VLM;
   if (IT_REDMAX)
     return it_red_max(n, tmp);
   while (n > 4) {
@@ -174,6 +238,7 @@ static inline int32_t it_tree_max(unsigned int n, int32_t *tmp) {
 // tmp eight words.
 static inline int32_t it_tree_top2(unsigned int n, int32_t *tmp,
                                    int32_t *second) {
+  IT_VLM;
   if (IT_REDMAX) {
     // top, then the max of v8 and of v0 without the top lane (the lanes of
     // v0 are distinct, so only the top lane is set, to 0: a second of 0
@@ -285,9 +350,9 @@ static inline int32_t it_g_of(int32_t v) {
 
 // pu_update (power_update.c) with G taken from the V row of w, so the owner
 // does not first store a G row: the table index min(G, 101) is
-// min(max(V >> G_SHIFT, MinG), 101). The two strips of the row (N <= 2 *
-// UV_VLMAX) use separate registers, so their chains overlap, and the
-// division for Delta waits in the shadow of the vector work.
+// min(max(V >> G_SHIFT, MinG), 101). The strips of the row go in pairs that
+// use separate registers, so their chains overlap, and the division for
+// Delta waits in the shadow of the vector work of the first pair.
 // The vector part of it_pu_update: the new P row of a user with the n - 1
 // allocated subcarriers klist[0 .. n - 2] and the new one k (res_alloc[k]
 // already 1) into dst (the P row itself, or another buffer), from the old P
@@ -298,29 +363,42 @@ static inline int32_t it_pu_calc(int32_t *dst, const int32_t *p_row,
                                  const int32_t *klist, int32_t n,
                                  unsigned int k, unsigned int N,
                                  int32_t *pk) {
-  const unsigned int n0 = N < UV_VLMAX ? N : UV_VLMAX, n1 = N - n0;
-  IT_PU_FRONT("v0", "v4", "v8", "v12", v_row, res_alloc, p_row, n0);
-  if (n1)
-    IT_PU_FRONT("v16", "v20", "v24", "v28", v_row + n0, res_alloc + n0,
-                p_row + n0, n1);
+  IT_VLM;
+  int32_t sum = 0;
+  uint32_t m = 0;
+  for (unsigned int p = 0; p < N; p += 2 * vlm) {
+    const unsigned int na = it_strip(N, p);
+    const unsigned int nb = p + na < N ? it_strip(N, p + na) : 0;
+    IT_PU_FRONT("v0", "v4", "v8", "v12", v_row + p, res_alloc + p, p_row + p,
+                na);
+    if (nb)
+      IT_PU_FRONT("v16", "v20", "v24", "v28", v_row + p + na,
+                  res_alloc + p + na, p_row + p + na, nb);
+    if (p == 0) {
+      SP_BEGIN(spt);
+      sum = CTRL_P_SCALE + pu_inv(it_g_of(v_row[k]));
+      for (int32_t j = 0; j < n - 1; ++j)
+        sum += pu_inv(it_g_of(v_row[klist[j]]));
+      m = 0xFFFFFFFFu / (uint32_t)(n + 1) + 1;
+      SP_END(spt, SP_PUSUM);
+    }
+    IT_PU_BACK("v4", "v8", "v12", "v0", dst + p, sum, m, na);
+    if (nb)
+      IT_PU_BACK("v20", "v24", "v28", "v16", dst + p + na, sum, m, nb);
+  }
 
-  int32_t sum = CTRL_P_SCALE + pu_inv(it_g_of(v_row[k]));
-  for (int32_t j = 0; j < n - 1; ++j)
-    sum += pu_inv(it_g_of(v_row[klist[j]]));
-  const uint32_t m = 0xFFFFFFFFu / (uint32_t)(n + 1) + 1;
-  IT_PU_BACK("v4", "v8", "v12", "v0", dst, sum, m, n0);
-  if (n1)
-    IT_PU_BACK("v20", "v24", "v28", "v16", dst + n0, sum, m, n1);
-
+  SP_BEGIN(spd);
   const int32_t delta = sum / n;
   const int32_t p = delta - pu_inv(it_g_of(v_row[k]));
   *pk = p > 0 ? p : 0;
+  SP_END(spd, SP_PUDIV);
   return delta;
 }
 
 int32_t it_pu_update(int32_t *p_row, const int32_t *v_row, int32_t *res_alloc,
                      int32_t *ua_row, int32_t *klist, int32_t *nalloc,
                      unsigned int k, unsigned int N) {
+  SP_BEGIN(spb);
   res_alloc[k] = 1;
   ua_row[k] = 1;
   const int32_t n = *nalloc + 1;
@@ -328,12 +406,15 @@ int32_t it_pu_update(int32_t *p_row, const int32_t *v_row, int32_t *res_alloc,
   *nalloc = n;
   // the vector loads below must see ResAllocMap[k] = 1
   snrt_fence_snitch();
+  SP_END(spb, SP_BOOK);
   int32_t pk;
   const int32_t delta =
       it_pu_calc(p_row, p_row, v_row, res_alloc, klist, n, k, N, &pk);
+  SP_BEGIN(spf);
   // P[w][k] after the vector store of the same row
   snrt_fence_spatz();
   p_row[k] = pk;
+  SP_END(spf, SP_FENCE);
   return delta;
 }
 
@@ -346,18 +427,23 @@ int32_t it_pu_spec(int32_t *spec, const int32_t *p_row, const int32_t *v_row,
                    int32_t *res_alloc, const int32_t *klist,
                    const int32_t *nalloc, unsigned int k, unsigned int N,
                    int32_t *pk) {
+  SP_BEGIN(spb);
   res_alloc[k] = 1;
   snrt_fence_snitch();
+  SP_END(spb, SP_BOOK);
   const int32_t delta =
       it_pu_calc(spec, p_row, v_row, res_alloc, klist, *nalloc + 1, k, N, pk);
+  SP_BEGIN(spf);
   snrt_fence_spatz();
   res_alloc[k] = 0;
+  SP_END(spf, SP_FENCE);
   return delta;
 }
 
 void it_pu_commit(int32_t *p_row, const int32_t *spec, int32_t *ua_row,
                   int32_t *klist, int32_t *nalloc, unsigned int k,
                   unsigned int N, int32_t pk) {
+  IT_VLM;
   ua_row[k] = 1;
   const int32_t n = *nalloc + 1;
   klist[n - 1] = k;
@@ -382,14 +468,15 @@ unsigned int it_u_rows(int32_t *rows, const int32_t *C,
                        const int32_t *R1, unsigned int u0, unsigned int u1,
                        unsigned int M, unsigned int ldr, unsigned int N,
                        int32_t *bnd) {
-  // The bounds of up to UV_VLMAX rows at a time, one row per lane: strided
+  IT_VLM;
+  // The bounds of up to it_vlmax rows at a time, one row per lane: strided
   // loads down the columns of R1 and C (vl padded to a multiple of 4; the
   // padded lanes read past row u1 and are not used). bnd: 2 * UV_VLMAX words.
   const unsigned int r1stride = ldr * sizeof(int32_t);
   const unsigned int cstride = N * sizeof(int32_t);
   unsigned int n = 0;
-  for (unsigned int l0 = u0; l0 < u1; l0 += UV_VLMAX) {
-    const unsigned int nr = u1 - l0 < UV_VLMAX ? u1 - l0 : UV_VLMAX;
+  for (unsigned int l0 = u0; l0 < u1; l0 += vlm) {
+    const unsigned int nr = u1 - l0 < vlm ? u1 - l0 : vlm;
     it_vl(it_up4(nr));
     asm volatile("vxor.vv v0, v0, v0");
     asm volatile("vxor.vv v4, v4, v4");
@@ -427,23 +514,26 @@ unsigned int it_u_rows(int32_t *rows, const int32_t *C,
   return n;
 }
 
-// U rows += R1[l][w] * s on the listed rows, with s of both strips in v24 /
-// v28, and v8 = max(Umax, -Umin) of those rows
-static inline void it_u_rows_add(int32_t *U, const int32_t *R1,
-                                 unsigned int w, const int32_t *rows,
-                                 unsigned int n, unsigned int ldr,
-                                 unsigned int N) {
+// U rows += R1[l][w] * s on the listed rows, s = 1 - 2 * R2[w] computed per
+// strip into v24 (and stored to sbuf if not NULL, for it_u_late), and v8 =
+// max(Umax, -Umin) of those rows
+static inline void it_u_part(int32_t *U, const int32_t *R1,
+                             const int32_t *r2w, unsigned int w,
+                             const int32_t *rows, unsigned int n,
+                             unsigned int ldr, unsigned int N,
+                             int32_t *sbuf) {
+  IT_VLM;
   it_vl(N);
   asm volatile("vxor.vv v8, v8, v8");
   asm volatile("vxor.vv v12, v12, v12");
-  for (unsigned int p = 0, j = 0; p < N; ++j) {
+  for (unsigned int p = 0; p < N;) {
     const unsigned int vl = it_vl(N - p);
+    IT_SIGN("v24", r2w + p);
+    if (sbuf)
+      asm volatile("vse32.v v24, (%0)" ::"r"(sbuf + p) : "memory");
     for (unsigned int r = 0; r < n; ++r) {
       const unsigned int l = (unsigned int)rows[r];
-      if (j)
-        IT_U_ROW("v0", "v28", U + l * N + p, R1[l * ldr + w]);
-      else
-        IT_U_ROW("v0", "v24", U + l * N + p, R1[l * ldr + w]);
+      IT_U_ROW("v0", "v24", U + l * N + p, R1[l * ldr + w]);
     }
     p += vl;
   }
@@ -452,25 +542,11 @@ static inline void it_u_rows_add(int32_t *U, const int32_t *R1,
   asm volatile("vmax.vv v8, v8, v12");
 }
 
-// U part of the pass on the listed rows only: s of both strips into v24 /
-// v28, then it_u_rows_add
-static inline void it_u_part(int32_t *U, const int32_t *R1,
-                             const int32_t *r2w, unsigned int w,
-                             const int32_t *rows, unsigned int n,
-                             unsigned int ldr, unsigned int N) {
-  const unsigned int vl0 = it_vl(N);
-  IT_SIGN("v24", r2w);
-  if (N > vl0) {
-    it_vl(N - vl0);
-    IT_SIGN("v28", r2w + vl0);
-  }
-  it_u_rows_add(U, R1, w, rows, n, ldr, N);
-}
-
 // 1 if an element of the n listed U rows is outside the clamp margin (v8,
 // v12 and v16 scratch, trk as in it_pass)
 int it_u_check(const int32_t *U, const int32_t *rows, unsigned int n,
                unsigned int N, int32_t *trk) {
+  IT_VLM;
   if (!n)
     return 0;
   it_vl(N);
@@ -491,52 +567,33 @@ int it_u_check(const int32_t *U, const int32_t *rows, unsigned int n,
   asm volatile("vmax.vv v8, v8, v12");
   asm volatile("vse32.v v8, (%0)" ::"r"(trk) : "memory");
   snrt_fence_spatz();
-  return it_flag_scan(trk, N < UV_VLMAX ? N : UV_VLMAX);
+  return it_flag_scan(trk, it_strip(N, 0));
 }
-
-// s of both strips (v24 / v28, as left by it_pass) into sbuf
-static inline void it_s_save(int32_t *sbuf, unsigned int N) {
-  const unsigned int vl0 = it_vl(N);
-  asm volatile("vse32.v v24, (%0)" ::"r"(sbuf) : "memory");
-  if (N > vl0) {
-    it_vl(N - vl0);
-    asm volatile("vse32.v v28, (%0)" ::"r"(sbuf + vl0) : "memory");
-  }
-}
-
-// Strips of columns per U row in it_u_late
-#define IT_U_STRIPS(N) ((N) > UV_VLMAX ? 2u : 1u)
 
 // The U part of a pass one iteration later (see main.c), with s from sbuf
-// (it_s_save) as R2[w] may already be flipped; trk as in it_pass. The work
-// is split in units of one strip of one row: unit u is strip
-// u % IT_U_STRIPS(N) of row rows[u / IT_U_STRIPS(N)], and this core updates
+// (stored by the pass) as R2[w] may already be flipped; trk as in it_pass.
+// The work is split in units of one strip of one row: unit u is strip
+// u % it_strips(N) of row rows[u / it_strips(N)], and this core updates
 // units [u0, u1), so the cores' shares differ by at most one strip instead
 // of one row. Returns 1 if a U element crossed the clamp margin.
 int it_u_late(int32_t *U, const int32_t *R1, const int32_t *sbuf,
               unsigned int w, const int32_t *rows, unsigned int u0,
               unsigned int u1, unsigned int ldr, unsigned int N,
               int32_t *trk) {
+  IT_VLM;
   if (u0 >= u1)
     return 0;
-  const unsigned int ns = IT_U_STRIPS(N);
-  const unsigned int vl0 = it_vl(N);
-  asm volatile("vle32.v v24, (%0)" ::"r"(sbuf));
-  if (N > vl0) {
-    it_vl(N - vl0);
-    asm volatile("vle32.v v28, (%0)" ::"r"(sbuf + vl0));
-  }
+  const unsigned int ns = it_strips(N);
   it_vl(N);
   asm volatile("vxor.vv v8, v8, v8");
   asm volatile("vxor.vv v12, v12, v12");
   for (unsigned int j = 0; j < ns; ++j) {
-    it_vl(N - j * vl0);
+    const unsigned int p = j * vlm;
+    it_vl(N - p);
+    asm volatile("vle32.v v24, (%0)" ::"r"(sbuf + p));
     for (unsigned int u = u0 + (j + ns - u0 % ns) % ns; u < u1; u += ns) {
       const unsigned int l = (unsigned int)rows[u / ns];
-      if (j)
-        IT_U_ROW("v0", "v28", U + l * N + vl0, R1[l * ldr + w]);
-      else
-        IT_U_ROW("v0", "v24", U + l * N, R1[l * ldr + w]);
+      IT_U_ROW("v0", "v24", U + l * N + p, R1[l * ldr + w]);
     }
   }
   it_vl(N);
@@ -544,16 +601,16 @@ int it_u_late(int32_t *U, const int32_t *R1, const int32_t *sbuf,
   asm volatile("vmax.vv v8, v8, v12");
   asm volatile("vse32.v v8, (%0)" ::"r"(trk) : "memory");
   snrt_fence_spatz();
-  return it_flag_scan(trk, N < UV_VLMAX ? N : UV_VLMAX);
+  return it_flag_scan(trk, it_strip(N, 0));
 }
 
 // Update pass after an odd iteration won by user w: the nu U rows listed in
 // urows (it_u_rows), V rows [v0, v1) and colS of those rows (G is left
 // stale, see IT_VS_ROW). R1 and AR1
-// have row pitch ldr. trk is a scratch of UV_VLMAX words. If sbuf is not
+// have row pitch ldr. trk is a scratch of it_vlmax words. If sbuf is not
 // NULL, s is stored there for it_u_late. Returns 1 if a U element crossed
 // the clamp margin (then the caller fixes columns and calls it_s_rows).
-// rev 1 runs the second strip of columns first, so that the cores do not all
+// rev 1 starts at the middle strip of columns, so that the cores do not all
 // stream the same L1 lines (controllers) at the same time.
 int it_pass(int32_t *U, int32_t *V, const int32_t *P,
             int32_t *colS, const int32_t *R1, const int32_t *AR1,
@@ -561,49 +618,32 @@ int it_pass(int32_t *U, int32_t *V, const int32_t *P,
             unsigned int nu, unsigned int v0, unsigned int v1,
             unsigned int ldr, unsigned int N, int32_t *trk,
             int32_t *sbuf, unsigned int rev) {
+  IT_VLM;
   const int32_t *r2w = R2 + w * N;
   if (nu) {
-    it_u_part(U, R1, r2w, w, urows, nu, ldr, N);
+    it_u_part(U, R1, r2w, w, urows, nu, ldr, N, sbuf);
     asm volatile("vse32.v v8, (%0)" ::"r"(trk) : "memory");
-  } else {
-    // s of both strips for the V part
-    const unsigned int vl0 = it_vl(N);
-    IT_SIGN("v24", r2w);
-    if (N > vl0) {
-      it_vl(N - vl0);
-      IT_SIGN("v28", r2w + vl0);
-    }
   }
-  if (sbuf)
-    it_s_save(sbuf, N);
-  const unsigned int vl0 = N < UV_VLMAX ? N : UV_VLMAX;
-  for (unsigned int jj = 0; jj < 2; ++jj) {
-    const unsigned int j = jj ^ (rev & 1), p = j ? vl0 : 0;
-    if (p >= N)
-      continue;
+  const unsigned int ns = it_strips(N), so = (rev & 1) ? ns / 2 : 0;
+  for (unsigned int jj = 0; jj < ns; ++jj) {
+    const unsigned int j = jj + so < ns ? jj + so : jj + so - ns;
+    const unsigned int p = j * vlm;
     it_vl(N - p);
-    if (j == 0) {
-      asm volatile("vxor.vv v16, v16, v16");
-      asm volatile("vadd.vi v16, v16, -1");
-    } else {
-      asm volatile("vxor.vv v20, v20, v20");
-      asm volatile("vadd.vi v20, v20, -1");
-    }
+    // s of this strip
+    IT_SIGN("v24", r2w + p);
+    if (sbuf && !nu)
+      asm volatile("vse32.v v24, (%0)" ::"r"(sbuf + p) : "memory");
+    asm volatile("vxor.vv v16, v16, v16");
+    asm volatile("vadd.vi v16, v16, -1");
     for (unsigned int i = v0; i < v1; ++i) {
       const unsigned int o = i * N + p;
       const int32_t a = AR1[i * ldr + w];
-      if (j == 0)
-        IT_VS_ROW("v16", "v24", V + o, P + o, a);
-      else
-        IT_VS_ROW("v20", "v28", V + o, P + o, a);
+      IT_VS_ROW("v16", "v24", V + o, P + o, a);
     }
-    if (j == 0)
-      asm volatile("vse32.v v16, (%0)" ::"r"(colS + p) : "memory");
-    else
-      asm volatile("vse32.v v20, (%0)" ::"r"(colS + p) : "memory");
+    asm volatile("vse32.v v16, (%0)" ::"r"(colS + p) : "memory");
   }
   snrt_fence_spatz();
-  return nu ? it_flag_scan(trk, N < UV_VLMAX ? N : UV_VLMAX) : 0;
+  return nu ? it_flag_scan(trk, it_strip(N, 0)) : 0;
 }
 
 // colS of rows [r0, r1) from P and V (no update), without row skip (none if
@@ -611,11 +651,10 @@ int it_pass(int32_t *U, int32_t *V, const int32_t *P,
 void it_s_rows(int32_t *colS, const int32_t *P, const int32_t *V,
                unsigned int r0, unsigned int r1, unsigned int skip,
                unsigned int N, unsigned int rev) {
-  const unsigned int vl0 = N < UV_VLMAX ? N : UV_VLMAX;
-  for (unsigned int jj = 0; jj < 2; ++jj) {
-    const unsigned int p = (jj ^ (rev & 1)) ? vl0 : 0;
-    if (p >= N)
-      continue;
+  IT_VLM;
+  const unsigned int ns = it_strips(N), so = (rev & 1) ? ns / 2 : 0;
+  for (unsigned int jj = 0; jj < ns; ++jj) {
+    const unsigned int p = (jj + so < ns ? jj + so : jj + so - ns) * vlm;
     it_vl(N - p);
     asm volatile("vxor.vv v16, v16, v16");
     asm volatile("vadd.vi v16, v16, -1");
@@ -637,6 +676,7 @@ void it_s_rows(int32_t *colS, const int32_t *P, const int32_t *V,
 // finalization)
 void it_g_rows(int32_t *G, const int32_t *V, unsigned int r0,
                unsigned int r1, unsigned int N) {
+  IT_VLM;
   for (unsigned int i = r0; i < r1; ++i)
     for (unsigned int p = 0; p < N;) {
       unsigned int vl = it_vl(N - p);
@@ -654,6 +694,7 @@ void it_g_rows(int32_t *G, const int32_t *V, unsigned int r0,
 void it_fix_cols(int32_t *V, const int32_t *U, const int32_t *A,
                  const int32_t *D, unsigned int k0, unsigned int k1,
                  unsigned int M, unsigned int N, unsigned int lda) {
+  IT_VLM;
   const unsigned int stride = N * sizeof(int32_t);
   const unsigned int astride = lda * sizeof(int32_t);
   for (unsigned int k = k0; k < k1; ++k) {
@@ -761,7 +802,7 @@ static volatile int it_cprof_on[16] __attribute__((section(".data")));
   } while (0)
 #endif
 
-// Selection on one core over its rows [r0, r1) (1 <= r1 - r0 <= UV_VLMAX):
+// Selection on one core over its rows [r0, r1) (1 <= r1 - r0 <= it_vlmax):
 // Smax of its colS over the free columns, then its candidate columns and
 // their exact keys. Smax of the core's own rows is at most the global one,
 // so its threshold is too, and the core's best key is exact; the winner is
@@ -777,9 +818,11 @@ int32_t it_cands(const int32_t *colS, const int32_t *P, const int32_t *V,
                  const int32_t *uidx, const int32_t *lidx, unsigned int r0,
                  unsigned int r1, unsigned int skip, unsigned int N,
                  int32_t *scr, int *kb) {
-  const unsigned int vl0 = N < UV_VLMAX ? N : UV_VLMAX;
-  const unsigned int vl1 = N - vl0;
-  const unsigned int vl0p = it_up4(vl0), vl1p = it_up4(vl1);
+  IT_VLM;
+  // strip s covers columns [s * it_vlmax, ..), the first one is the longest
+  const unsigned int ns = it_strips(N);
+  const unsigned int vl0 = it_strip(N, 0);
+  const unsigned int vl0p = it_up4(vl0);
   int32_t *ckey = scr, *tmp = scr + 2 * UV_VLMAX, *gscr = tmp + 16;
   const unsigned int gstride = N * sizeof(int32_t);
 #if IT_CPROF
@@ -792,17 +835,25 @@ int32_t it_cands(const int32_t *colS, const int32_t *P, const int32_t *V,
   // candidate column and T = Smax >> 7 << 7, so thr = T - (T >> 14) - 2 is
   // at most the threshold of Smax. If the second key's column cannot reach
   // thr, that column is the only candidate.
+  // Per lane, v0 keeps the largest and v8 the second largest key of the strips
   it_vl(vl0p);
   IT_PACK_KEY("v0", colS, kidx);
   IT_PAD("v0", vl0, lidx);
-  if (!vl1) {
+  if (ns == 1) {
     asm volatile("vxor.vv v8, v8, v8");
     asm volatile("vadd.vi v8, v8, -1");
-  } else {
-    it_vl(vl1p);
-    IT_PACK_KEY("v20", colS + vl0, kidx + vl0);
-    IT_PAD("v20", vl1, lidx);
-    asm volatile("vmin.vv v8, v0, v20");
+  }
+  for (unsigned int st = 1; st < ns; ++st) {
+    const unsigned int p = st * vlm, vl = it_strip(N, p);
+    it_vl(it_up4(vl));
+    IT_PACK_KEY("v20", colS + p, kidx + p);
+    IT_PAD("v20", vl, lidx);
+    if (st == 1) {
+      asm volatile("vmin.vv v8, v0, v20");
+    } else {
+      asm volatile("vmin.vv v12, v0, v20");
+      asm volatile("vmax.vv v8, v8, v12");
+    }
     asm volatile("vmax.vv v0, v0, v20");
   }
   int32_t second;
@@ -816,18 +867,19 @@ int32_t it_cands(const int32_t *colS, const int32_t *P, const int32_t *V,
   CP_ADD(CP_SINGLE, single);
   CP_LAP(CP_BEST);
 
-  // Otherwise the candidate keys of both strips, kept in ckey; strip 1
-  // folded into v0
+  // Otherwise the candidate keys of all strips, kept in ckey (strip s at
+  // ckey + s * it_vlmax); the other strips folded into v0
   if (!single) {
     it_vl(vl0p);
     IT_CAND_KEY("v0", colS, kidx, thr);
     IT_PAD("v0", vl0, lidx);
     asm volatile("vse32.v v0, (%0)" ::"r"(ckey) : "memory");
-    if (vl1) {
-      it_vl(vl1p);
-      IT_CAND_KEY("v8", colS + vl0, kidx + vl0, thr);
-      IT_PAD("v8", vl1, lidx);
-      asm volatile("vse32.v v8, (%0)" ::"r"(ckey + UV_VLMAX) : "memory");
+    for (unsigned int st = 1; st < ns; ++st) {
+      const unsigned int p = st * vlm, vl = it_strip(N, p);
+      it_vl(it_up4(vl));
+      IT_CAND_KEY("v8", colS + p, kidx + p, thr);
+      IT_PAD("v8", vl, lidx);
+      asm volatile("vse32.v v8, (%0)" ::"r"(ckey + p) : "memory");
       asm volatile("vmax.vv v0, v0, v8");
     }
   }
@@ -872,9 +924,10 @@ int32_t it_cands(const int32_t *colS, const int32_t *P, const int32_t *V,
     it_vl(vl0p);
     asm volatile("vle32.v v0, (%0)" ::"r"(ckey));
     IT_KEY_BELOW("v0", kc);
-    if (vl1) {
-      it_vl(vl1p);
-      asm volatile("vle32.v v8, (%0)" ::"r"(ckey + UV_VLMAX));
+    for (unsigned int st = 1; st < ns; ++st) {
+      const unsigned int p = st * vlm;
+      it_vl(it_up4(it_strip(N, p)));
+      asm volatile("vle32.v v8, (%0)" ::"r"(ckey + p));
       IT_KEY_BELOW("v8", kc);
       asm volatile("vmax.vv v0, v0, v8");
     }

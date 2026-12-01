@@ -29,9 +29,14 @@
 // timed region; run 0 is the first touch of the inputs, the later runs are
 // hot. Each active core checks its rows of P and UserResAllocMap, core 0
 // ResAllocMap and the winner of every iteration.
+//
+// Only the primary hart of each active core runs, with the Spatz lock held (full VRF).
+// FULL_LOCK=0 runs it without the lock: on a dual-thread Spatz each row is then processed in
+// strips of half the length (test of the strip handling).
 
 #include <benchmark.h>
 #include <snrt.h>
+#include <spatz_lock.h>
 #include <stdio.h>
 
 #include DATAHEADER
@@ -49,6 +54,9 @@
 #endif
 
 #define NUM_RUNS 2
+#ifndef FULL_LOCK
+#define FULL_LOCK 1
+#endif
 // IT_HELPER 1: in an iteration without a pass (only row w of the winner w
 // changed, and column k* was taken), a helper core runs the power update of
 // row w and the exact key of row w, while the owner of row w selects over
@@ -187,6 +195,15 @@ typedef struct {
   volatile int32_t it;
   int32_t pad[13];
 } it_slot_t;
+// IT_AMOMAX 1: before the barrier every core folds its key into the word of the iteration with
+// amomax, so the merge after the barrier reads one word instead of every slot: a slot load is a
+// round trip to another tile. Iteration j uses word j % 3; at the start of iteration j the lead
+// core resets word (j + 1) % 3, which every core has read before the previous barrier.
+#ifndef IT_AMOMAX
+#define IT_AMOMAX 1
+#endif
+static it_word_t wbest[3] __attribute__((section(".data")));
+
 static it_slot_t slot[2][ACTIVE_CORES]
     __attribute__((section(".data"), aligned(64)));
 static int errors[ACTIVE_CORES] __attribute__((section(".data")));
@@ -231,12 +248,14 @@ typedef struct {
   uint32_t core_mask, tile_mask;
 } active_mask_t;
 
-// Masks of the barrier of harts 0 .. ACTIVE_CORES - 1 (all in group 0)
+// Masks of the barrier of the primary harts of cores 0 .. ACTIVE_CORES - 1 (all in group 0).
+// The core mask is per hart: with two harts per core the primary harts are the even ones.
 static active_mask_t active_mask(void) {
-  const unsigned int cpt = snrt_cluster_core_per_tile();
+  const unsigned int cpt = snrt_cluster_vpu_per_tile();
+  const unsigned int hpc = snrt_cluster_core_per_tile() / cpt;
   active_mask_t m = {0, 0};
-  for (unsigned int h = 0; h < ACTIVE_CORES && h < cpt; ++h)
-    m.core_mask |= 1u << h;
+  for (unsigned int c = 0; c < ACTIVE_CORES && c < cpt; ++c)
+    m.core_mask |= 1u << (hpc * c);
   const unsigned int tiles = (ACTIVE_CORES + cpt - 1) / cpt;
   m.tile_mask = tiles > 1 ? (1u << tiles) - 1 : SNRT_BARRIER_TILE_MASK_SELF;
   return m;
@@ -266,6 +285,8 @@ static int check(int32_t *first, int32_t name, const int32_t *got,
 int main() {
   const unsigned int cid = snrt_cluster_vpu_idx();
   const int active = snrt_cluster_is_primary() && cid < ACTIVE_CORES;
+  // The report and the global checks run on one hart
+  const int lead = snrt_cluster_is_primary() && cid == 0;
   const active_mask_t amask = active_mask();
   unsigned int u0, u1, v0, v1, k0, k1;
   split(CTRL_N, cid, ACTIVE_CORES, &u0, &u1);
@@ -275,7 +296,7 @@ int main() {
   const unsigned int stag = IT_STAGGER ? (cid & 1) : 0;
 
   snrt_cluster_hw_barrier();
-  if (cid == 0 &&
+  if (lead &&
       ACTIVE_CORES > snrt_cluster_vpu_num() / snrt_cluster_group_num())
     printf("warning: %u cores span more than one group\n", ACTIVE_CORES);
   if (XBAR_OFFSET)
@@ -283,7 +304,7 @@ int main() {
   l1d_part_folded(snrt_cluster_vpu_per_tile(), L1D_FOLD);
   int32_t *my_ra = res_alloc + cid * IT_TBL, *my_kidx = kidx + cid * IT_TBL;
   int32_t *my_uidx = uidx + cid * IT_TBL, *my_lidx = lidx + cid * IT_TBL;
-  if (cid == 0)
+  if (lead)
     pu_init_tab();
   if (active) {
     for (unsigned int i = 0; i < IT_TBL; ++i) {
@@ -294,6 +315,14 @@ int main() {
     snrt_fence_snitch();
   }
   snrt_cluster_hw_barrier();
+  if (active) {
+    if (FULL_LOCK)
+      spatz_lock_acquire();
+    // vector lengths of the mode the kernels run in
+    it_set_vlmax();
+    uv_set_vlmax();
+    pu_set_vlmax();
+  }
 
 #pragma clang loop unroll(disable)
   for (int run = 0; run < NUM_RUNS; ++run) {
@@ -312,13 +341,15 @@ int main() {
         my_ra[k] = 0;
         my_kidx[k] = 127 - (int32_t)k;
       }
-      if (cid == 0) {
+      if (lead) {
         uflag[0].v = 0;
         uflag[1].v = 0;
         for (unsigned int c = 0; c < ACTIVE_CORES; ++c) {
           slot[0][c].it = 0;
           slot[1][c].it = 0;
         }
+        for (unsigned int b = 0; b < 3; ++b)
+          wbest[b].v = -1;
         ulate.v = 0;
       }
       snrt_fence_snitch();
@@ -399,6 +430,15 @@ int main() {
       int32_t spec_d = 0, spec_pk = 0;
       int32_t *my_spec = pspec + cid * IT_CP;
       const unsigned int iters = run ? CTRL_ITERS : CTRL_WARM_ITERS;
+      // IT_AMOMAX: max-key word of the iteration (j % 3) and of the previous one; the helper
+      // and its row of the previous iteration (whose key the helper published, not the owner);
+      // this core's last published key and column; full slot scan after a slow path
+      unsigned int bw = 0, bw_prev = 2;
+      int pub_hc = -1;
+      unsigned int pub_row = CTRL_M;
+      int32_t pub_key = -1;
+      int pub_k = -1;
+      int scan_next = 0;
 #pragma clang loop unroll(disable)
       for (unsigned int j = 0; j <= iters; ++j) {
         const int pass = j > 0 && ((j - 1) & 1);
@@ -406,6 +446,11 @@ int main() {
         unsigned int pt = benchmark_get_cycle();
 #if IT_CPROF
         it_cprof_on[cid] = run == NUM_RUNS - 1 && j > 0 && j < iters;
+#endif
+#if IT_SPROF
+        it_sp_on[cid] = run == NUM_RUNS - 1 && j > 0 && j < iters;
+        it_sp_pass[cid] = pass;
+        it_sp_own[cid] = 0;
 #endif
 #define PROF(ph)                                                               \
   do {                                                                         \
@@ -419,7 +464,7 @@ int main() {
       pt = pn;                                                                 \
     }                                                                          \
   } while (0)
-        if (flip && cid == 0)
+        if (flip && lead)
           it_flip_r2(ctrl_R2, flip_w, CTRL_N);
         flip = 0;
         // roles in an iteration without a pass (IT_HELPER): this core's key
@@ -430,23 +475,47 @@ int main() {
         int reuse_k = -1;
         unsigned int skip_w = CTRL_M, row_w = 0;
         if (j > 0) {
-          // the cores hold different users, so their keys never tie
+          SP_BEGIN(spm);
+          // the cores hold different users, so their keys never tie. Every key and column is
+          // loaded in one round: the slots are on different lines, mostly in other tiles, and
+          // the decisions below then need no further dependent loads.
           const it_slot_t *ks = slot[(j - 1) & 1];
-          int32_t kv[ACTIVE_CORES];
-#pragma clang loop unroll(full)
-          for (unsigned int c = 0; c < ACTIVE_CORES; ++c)
-            kv[c] = ks[c].key;
-          int32_t best = kv[0];
+          int32_t best = -1;
           unsigned int bc = 0;
-#pragma clang loop unroll(full)
-          for (unsigned int c = 1; c < ACTIVE_CORES; ++c)
-            if (kv[c] > best) {
-              best = kv[c];
-              bc = c;
+          int bk = -1, found = 0;
+          if (IT_AMOMAX && lead)
+            wbest[bw == 2 ? 0 : bw + 1].v = -1;
+          if (IT_AMOMAX && !scan_next) {
+            // the largest key of iteration j - 1 and the slot it came from: the owner core of
+            // its user, or the helper for the row the helper published
+            best = wbest[bw_prev].v;
+            if (best >= 0) {
+              const unsigned int bw_user = 127 - (unsigned int)(best & 127);
+              bc = (pub_hc >= 0 && bw_user == pub_row)
+                       ? (unsigned int)pub_hc
+                       : split_owner(CTRL_M, bw_user, ACTIVE_CORES);
+              const int32_t kc = ks[bc].key;
+              bk = ks[bc].k;
+              found = kc == best;
             }
-          const int bk = ks[bc].k;
+          }
+          if (!found) {
+            // every slot (after a slow path, or if the slot above did not hold the key)
+            best = -1;
+            bc = 0;
+#pragma clang loop unroll(full)
+            for (unsigned int c = 0; c < ACTIVE_CORES; ++c) {
+              const int32_t kc = ks[c].key;
+              if (kc > best) {
+                best = kc;
+                bc = c;
+              }
+            }
+            bk = ks[bc].k;
+          }
+          scan_next = 0;
           const unsigned int w = 127 - (best & 127);
-          if (cid == 0) {
+          if (lead) {
             winners[3 * (j - 1)] = (int32_t)w;
             winners[3 * (j - 1) + 1] = bk;
             winners[3 * (j - 1) + 2] = best >> KEY_USER_BITS;
@@ -467,14 +536,21 @@ int main() {
                 break;
               }
             }
-            reuse = !owner && ks[cid].k != bk;
-            reuse_key = ks[cid].key;
-            reuse_k = ks[cid].k;
+            reuse = !owner && pub_k != bk;
+            reuse_key = pub_key;
+            reuse_k = pub_k;
             helper = hc == (int)cid;
             if (owner && hc >= 0)
               skip_w = w;
             row_w = w;
           }
+          // the helper publishes the key of row w in this iteration
+          pub_hc = hc;
+          pub_row = w;
+#if IT_SPROF
+          it_sp_own[cid] = owner;
+#endif
+          SP_END(spm, SP_MERGE);
           if (owner && pass && spec_k == bk && spec_w == w) {
             it_pu_commit(ctrl_P + w * CTRL_N, my_spec, ctrl_ua + w * CTRL_N,
                          klist + w * CTRL_N, &nalloc[w], bk, CTRL_N, spec_pk);
@@ -496,7 +572,7 @@ int main() {
           if (pass) {
             // flag word q & 1; the other one was last read before the
             // previous barrier
-            if (cid == 0)
+            if (lead)
               uflag[(q & 1) ^ 1].v = 0;
             // a late check crossed the margin: from now on as before
             if (!u_eager && ulate.v)
@@ -531,7 +607,7 @@ int main() {
                 rank = 0;
               }
               unsigned int r0, r1;
-              split(nall * IT_U_STRIPS(CTRL_N), rank, parts, &r0, &r1);
+              split(nall * it_strips_m(CTRL_N, it_vlmax), rank, parts, &r0, &r1);
               if (it_u_late(ctrl_U, ctrl_R1, sbuf + cid * IT_CP, late_w,
                             brows, r0, r1, CTRL_LDA_R1, CTRL_N,
                             trk + cid * IT_TP))
@@ -570,9 +646,19 @@ int main() {
             kb = kw;
           }
         }
+        SP_BEGIN(spp);
         slot[j & 1][cid].key = key;
         slot[j & 1][cid].k = kb;
         slot[j & 1][cid].it = (int32_t)(j + 1);
+        pub_key = key;
+        pub_k = kb;
+        // the largest key published so far in this iteration, before this one
+        int32_t prior = -1;
+        if (IT_AMOMAX)
+          asm volatile("amomax.w %0, %1, (%2)"
+                       : "=r"(prior)
+                       : "r"(key), "r"(&wbest[bw].v)
+                       : "memory");
         snrt_fence();
         spec_k = -1;
         // only for an odd j: the next iteration has a pass. Only if no key
@@ -580,12 +666,20 @@ int main() {
         // passes, and most other cores skip the work.
         int spec = IT_SPEC && (j & 1) && j < iters && key >= 0 && !owner_now &&
                    !helper;
-        if (spec) {
+        if (spec && IT_AMOMAX) {
+          spec = prior <= key;
+        } else if (spec) {
+          // independent loads, no early exit
           const it_slot_t *ks = slot[j & 1];
-          for (unsigned int c = 0; c < ACTIVE_CORES; ++c)
-            if (ks[c].it == (int32_t)(j + 1) && ks[c].key > key)
-              spec = 0;
+          int beaten = 0;
+#pragma clang loop unroll(full)
+          for (unsigned int c = 0; c < ACTIVE_CORES; ++c) {
+            const int32_t si = ks[c].it, sk = ks[c].key;
+            beaten |= (si == (int32_t)(j + 1)) & (sk > key);
+          }
+          spec = !beaten;
         }
+        SP_END(spp, SP_PUB);
         if (spec) {
           spec_w = 127 - (unsigned int)(key & 127);
           spec_k = kb;
@@ -611,7 +705,7 @@ int main() {
             for (unsigned int l = u0; l < u1; ++l)
               urows[u0 + nu++] = (int32_t)l;
             it_u_part(ctrl_U, ctrl_R1, ctrl_R2 + flip_w * CTRL_N, flip_w,
-                      urows + u0, nu, CTRL_LDA_R1, CTRL_N);
+                      urows + u0, nu, CTRL_LDA_R1, CTRL_N, 0);
             prows = urows + u0;
             pn = nu;
             snrt_fence();
@@ -629,12 +723,18 @@ int main() {
                              scr + cid * IT_SCR, &kb);
             slot[j & 1][cid].key = key;
             slot[j & 1][cid].k = kb;
+            pub_key = key;
+            pub_k = kb;
             snrt_fence();
             abar(amask);
           }
+          // the keys may have dropped below the word of this iteration
+          scan_next = 1;
         }
         if (pass)
           ++q;
+        bw_prev = bw;
+        bw = bw == 2 ? 0 : bw + 1;
         if (j == iters)
           break;
         if (pass)
@@ -650,15 +750,17 @@ int main() {
       abar(amask);
       LAP(T_FIN);
       cyc[T_TOTAL] = t - t0;
-      if (cid == 0)
+      if (lead)
         for (int i = 0; i < T_NUM; ++i)
           cycles[run][i] = cyc[i];
 #undef LAP
     }
     snrt_cluster_hw_barrier();
   }
+  if (active && FULL_LOCK)
+    spatz_lock_release();
 
-  if (cid == 0) {
+  if (lead) {
     // iteration j applies the winner of j - 1: an update pass for j - 1 odd
     const unsigned int odd = (CTRL_ITERS - 1) / 2;
     const unsigned int even = CTRL_ITERS - odd;
@@ -715,6 +817,29 @@ int main() {
                hlp[PH_CANDS] / hlp[PH_NUM], hlp[PH_BAR] / hlp[PH_NUM],
                hlp[PH_NUM]);
     }
+#if IT_SPROF
+    {
+      // per owner iteration / per iteration of a core that does not own the winner
+      static const char *sp_name[SP_NUM] = {"merge", "pu-sum", "pu-div", "book",
+                                            "fence", "scan", "publish"};
+      const unsigned int np = (CTRL_ITERS - 1) / 2, nn = CTRL_ITERS / 2;
+      for (int ps = 1; ps >= 0; --ps) {
+        const unsigned int ni = ps ? np : nn;
+        printf("scalar parts, %s pass: part owner other (cycles per iteration)\n",
+               ps ? "with" : "without");
+        for (int ph = 0; ph < SP_NUM; ++ph) {
+          unsigned int own = 0, oth = 0;
+          for (unsigned int c = 0; c < ACTIVE_CORES; ++c) {
+            own += it_sp[ps][1][c][ph];
+            oth += it_sp[ps][0][c][ph];
+          }
+          const unsigned int no = ni ? ni : 1;
+          const unsigned int nt = ni * (ACTIVE_CORES - 1) ? ni * (ACTIVE_CORES - 1) : 1;
+          printf("  %-8s %5u %5u\n", sp_name[ph], own / no, oth / nt);
+        }
+      }
+    }
+#endif
 #if IT_CPROF
     printf("it_cands per call: core calls top2 ckeys exact cols%% single%%\n");
     for (unsigned int c = 0; c < ACTIVE_CORES; ++c) {
@@ -731,7 +856,7 @@ int main() {
     int32_t *b = bad[cid];
     int err = check(b, 'P', ctrl_P, ctrl_P_exp, v0 * CTRL_N, v1 * CTRL_N);
     err += check(b, 'U', ctrl_ua, ctrl_ua_exp, v0 * CTRL_N, v1 * CTRL_N);
-    if (cid == 0) {
+    if (lead) {
       err += check(b, 'A', res_alloc, ctrl_res_exp, 0, CTRL_N);
       err += check(b, 'W', winners, ctrl_win_exp, 0, 3 * CTRL_ITERS);
     }
@@ -741,7 +866,7 @@ int main() {
   snrt_cluster_hw_barrier();
 
   int total = 0;
-  if (cid == 0) {
+  if (lead) {
     for (unsigned int c = 0; c < ACTIVE_CORES; ++c) {
       if (errors[c]) {
         const int32_t o = bad[c][1];

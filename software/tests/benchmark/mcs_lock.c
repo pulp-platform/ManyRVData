@@ -50,8 +50,12 @@ static mcs_binding_t mcs_bindings[MCS_MAX_HARTS][MCS_TLS_SLOTS] __attribute__((a
 // Acquire a free slot for this hart and lock
 static inline mcs_binding_core_t* mcs_bind_acquire_slot(mcs_lock_t* L) {
   uint32_t h = snrt_cluster_core_idx();
+  if (h >= MCS_MAX_HARTS) {
+    printf("[mcs_lock] FATAL: hart %u >= MCS_MAX_HARTS %u\n", h, (unsigned)MCS_MAX_HARTS);
+    for (;;) MCS_CPU_PARK();
+  }
   mcs_binding_t* row = mcs_bindings[h];
-  for (int i = h; i < MCS_TLS_SLOTS; ++i) {
+  for (int i = 0; i < MCS_TLS_SLOTS; ++i) {
     if (!row[i].core.in_use) {
       row[i].core.in_use = true;
       row[i].core.lock   = L;
@@ -62,7 +66,7 @@ static inline mcs_binding_core_t* mcs_bind_acquire_slot(mcs_lock_t* L) {
   }
   // If all slots busy, spin until one frees (or raise MCS_TLS_SLOTS)
   for (;;) {
-    for (int i = h; i < MCS_TLS_SLOTS; ++i) {
+    for (int i = 0; i < MCS_TLS_SLOTS; ++i) {
       if (!row[i].core.in_use) {
         row[i].core.in_use = true;
         row[i].core.lock   = L;
@@ -78,7 +82,7 @@ static inline mcs_binding_core_t* mcs_bind_acquire_slot(mcs_lock_t* L) {
 static inline mcs_binding_core_t* mcs_bind_find(mcs_lock_t* L) {
   uint32_t h = snrt_cluster_core_idx();
   mcs_binding_t* row = mcs_bindings[h];
-  for (int i = h; i < MCS_TLS_SLOTS; ++i) {
+  for (int i = 0; i < MCS_TLS_SLOTS; ++i) {
     if (row[i].core.in_use && row[i].core.lock == L) return &row[i].core;
   }
   return NULL; // unlocking a lock not held on this hart → no-op (or assert in debug)
