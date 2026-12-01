@@ -766,80 +766,138 @@ module cachepool_tile
     end
   end
 
+  localparam int unsigned FirstScalarPlane = NrTCDMPortsPerCore - NumScalarPerCC;
+  localparam int unsigned ScalarIdxWidth   = (NumScalarPerCC > 1) ? $clog2(NumScalarPerCC) : 1;
+
   for (genvar cb = 0; cb < NumL1CtrlTile; cb++) begin : gen_cache_connect
     // Only Snitch will send out amo requests
     // Ports from Spatz can bypass this module
 
     for (genvar j = 0; j < NrTCDMPortsPerCore; j++) begin : gen_cache_amo_connect
-      // One AMO-capable path per scalar port sharing this CC (the last
-      // NumScalarPerCC planes) -- each hart's own scalar port needs
-      // independent AMO capability, not just a single shared one.
-      if (j >= NrTCDMPortsPerCore - NumScalarPerCC) begin : gen_amo
-        spatz_cache_amo #(
-          .DataWidth        ( DataWidth        ),
-          .CoreIDWidth      ( CoreIDWidth      ),
-          .TileIDWidth      ( TileIDWidth      ),
-          .tcdm_req_t       ( tcdm_req_t       ),
-          .tcdm_rsp_t       ( tcdm_rsp_t       ),
-          .tcdm_req_chan_t  ( tcdm_req_chan_t  ),
-          .tcdm_rsp_chan_t  ( tcdm_rsp_chan_t  ),
-          .tcdm_user_t      ( tcdm_user_t      )
-        ) i_cache_amo (
-          .clk_i            (clk_i                    ),
-          .rst_ni           (rst_ni                   ),
-          .core_req_i       (cache_ctrl_req   [j][cb] ),
-          .core_rsp_ready_i (cache_xbar_pready[j][cb] ),
-          .core_rsp_o       (cache_bank_rsp   [j][cb] ),
-          .mem_req_o        (cache_amo_req    [j][cb] ),
-          .mem_rsp_ready_o  (cache_amo_pready [j][cb] ),
-          .mem_rsp_i        (cache_amo_rsp    [j][cb] )
-        );
+      // The scalar planes (the last NumScalarPerCC, one per hart sharing a CC) share one AMO
+      // unit per controller: its read-modify-write is atomic only against its own input, so two
+      // units in front of one controller let the harts' AMOs to the same word interleave. On
+      // dual-scalar builds tcdm_id_remapper joins the scalar planes on the last one (fresh
+      // req_ids: both harts of a CC carry the same user.core_id) and the other scalar planes'
+      // controller ports stay idle.
+      if (j >= FirstScalarPlane) begin : gen_amo
+        if (j != NrTCDMPortsPerCore - 1) begin : gen_merged_away
+          assign cache_req_valid[cb][j] = 1'b0;
+          assign cache_req_addr [cb][j] = '0;
+          assign cache_req_meta [cb][j] = '0;
+          assign cache_req_write[cb][j] = 1'b0;
+          assign cache_req_data [cb][j] = '0;
+          assign cache_req_strb [cb][j] = '0;
+          assign cache_rsp_ready[cb][j] = 1'b1;
+        end else begin : gen_amo_unit
+          tcdm_req_t                       amo_in_req;
+          tcdm_rsp_t                       amo_in_rsp;
+          logic                            amo_in_pready;
+          logic      [ScalarIdxWidth-1:0]  amo_in_hart;
 
-        tcdm_req_t cache_req_reg;
-        tcdm_rsp_t cache_rsp_reg;
+          if (NumScalarPerCC > 1) begin : gen_merge
+            tcdm_req_t [NumScalarPerCC-1:0] merge_in_req;
+            tcdm_rsp_t [NumScalarPerCC-1:0] merge_in_rsp;
+            logic      [NumScalarPerCC-1:0] merge_in_pready;
 
-        spill_register #(
-          .T      ( tcdm_req_chan_t ),
-          .Bypass ( 1'b0            )
-        ) i_spill_reg_cache_req (
-          .clk_i                                   ,
-          .rst_ni  ( rst_ni                          ),
-          .valid_i ( cache_amo_req[j][cb].q_valid    ),
-          .ready_o ( cache_amo_rsp[j][cb].q_ready    ),
-          .data_i  ( cache_amo_req[j][cb].q          ),
-          .valid_o ( cache_req_reg.q_valid           ),
-          .ready_i ( cache_rsp_reg.q_ready           ),
-          .data_o  ( cache_req_reg.q                 )
-        );
+            for (genvar s = 0; s < NumScalarPerCC; s++) begin : gen_merge_port
+              assign merge_in_req   [s] = cache_ctrl_req   [FirstScalarPlane+s][cb];
+              assign merge_in_pready[s] = cache_xbar_pready[FirstScalarPlane+s][cb];
+              assign cache_bank_rsp[FirstScalarPlane+s][cb] = merge_in_rsp[s];
+            end
 
-        spill_register #(
-          .T      ( tcdm_rsp_chan_t ),
-          .Bypass ( 1'b1            )
-        ) i_spill_reg_cache_rsp (
-          .clk_i   ( clk_i                          ),
-          .rst_ni  ( rst_ni                         ),
-          .valid_i ( cache_rsp_reg.p_valid          ),
-          .ready_o ( cache_rsp_ready [cb][j]        ),
-          .data_i  ( cache_rsp_reg.p                ),
-          .valid_o ( cache_amo_rsp   [j][cb].p_valid),
-          .ready_i ( cache_amo_pready[j][cb]        ),
-          .data_o  ( cache_amo_rsp   [j][cb].p      )
-        );
+            tcdm_id_remapper #(
+              .NumIn           ( NumScalarPerCC   ),
+              .IdWidth         ( $bits(reqid_t)   ),
+              .tcdm_req_t      ( tcdm_req_t       ),
+              .tcdm_rsp_t      ( tcdm_rsp_t       ),
+              .tcdm_req_chan_t ( tcdm_req_chan_t  ),
+              .tcdm_rsp_chan_t ( tcdm_rsp_chan_t  )
+            ) i_scalar_remapper (
+              .clk_i           ( clk_i            ),
+              .rst_ni          ( rst_ni           ),
+              .slv_req_i       ( merge_in_req     ),
+              .slv_rsp_o       ( merge_in_rsp     ),
+              .slv_rsp_ready_i ( merge_in_pready  ),
+              .mst_req_o       ( amo_in_req       ),
+              .mst_idx_o       ( amo_in_hart      ),
+              .mst_rsp_i       ( amo_in_rsp       ),
+              .mst_rsp_ready_o ( amo_in_pready    )
+            );
+          end else begin : gen_direct
+            assign amo_in_req            = cache_ctrl_req   [j][cb];
+            assign amo_in_hart           = '0;
+            assign amo_in_pready         = cache_xbar_pready[j][cb];
+            assign cache_bank_rsp[j][cb] = amo_in_rsp;
+          end
 
-        assign cache_req_valid[cb][j] = cache_req_reg.q_valid;
-        assign cache_req_addr [cb][j] = cache_req_reg.q.addr;
-        assign cache_req_meta [cb][j] = cache_req_reg.q.user;
-        assign cache_req_write[cb][j] = cache_req_reg.q.write;
-        assign cache_req_data [cb][j] = cache_req_reg.q.data;
-        assign cache_req_strb [cb][j] = cache_req_reg.q.strb;
+          spatz_cache_amo #(
+            .DataWidth        ( DataWidth        ),
+            .CoreIDWidth      ( CoreIDWidth      ),
+            .TileIDWidth      ( TileIDWidth      ),
+            .HartIdWidth      ( ScalarIdxWidth   ),
+            .tcdm_req_t       ( tcdm_req_t       ),
+            .tcdm_rsp_t       ( tcdm_rsp_t       ),
+            .tcdm_req_chan_t  ( tcdm_req_chan_t  ),
+            .tcdm_rsp_chan_t  ( tcdm_rsp_chan_t  ),
+            .tcdm_user_t      ( tcdm_user_t      )
+          ) i_cache_amo (
+            .clk_i            (clk_i                    ),
+            .rst_ni           (rst_ni                   ),
+            .core_req_i       (amo_in_req               ),
+            .core_hart_i      (amo_in_hart              ),
+            .core_rsp_ready_i (amo_in_pready            ),
+            .core_rsp_o       (amo_in_rsp               ),
+            .mem_req_o        (cache_amo_req    [j][cb] ),
+            .mem_rsp_ready_o  (cache_amo_pready [j][cb] ),
+            .mem_rsp_i        (cache_amo_rsp    [j][cb] )
+          );
 
-        assign cache_rsp_reg.p_valid = cache_rsp_valid[cb][j];
-        assign cache_rsp_reg.q_ready = cache_req_ready[cb][j];
-        assign cache_rsp_reg.p.data  = cache_rsp_data [cb][j];
-        assign cache_rsp_reg.p.user  = cache_rsp_meta [cb][j];
+          tcdm_req_t cache_req_reg;
+          tcdm_rsp_t cache_rsp_reg;
 
-        assign cache_rsp_reg.p.write = cache_rsp_write[cb][j];
+          spill_register #(
+            .T      ( tcdm_req_chan_t ),
+            .Bypass ( 1'b0            )
+          ) i_spill_reg_cache_req (
+            .clk_i                                   ,
+            .rst_ni  ( rst_ni                          ),
+            .valid_i ( cache_amo_req[j][cb].q_valid    ),
+            .ready_o ( cache_amo_rsp[j][cb].q_ready    ),
+            .data_i  ( cache_amo_req[j][cb].q          ),
+            .valid_o ( cache_req_reg.q_valid           ),
+            .ready_i ( cache_rsp_reg.q_ready           ),
+            .data_o  ( cache_req_reg.q                 )
+          );
 
+          spill_register #(
+            .T      ( tcdm_rsp_chan_t ),
+            .Bypass ( 1'b1            )
+          ) i_spill_reg_cache_rsp (
+            .clk_i   ( clk_i                          ),
+            .rst_ni  ( rst_ni                         ),
+            .valid_i ( cache_rsp_reg.p_valid          ),
+            .ready_o ( cache_rsp_ready [cb][j]        ),
+            .data_i  ( cache_rsp_reg.p                ),
+            .valid_o ( cache_amo_rsp   [j][cb].p_valid),
+            .ready_i ( cache_amo_pready[j][cb]        ),
+            .data_o  ( cache_amo_rsp   [j][cb].p      )
+          );
+
+          assign cache_req_valid[cb][j] = cache_req_reg.q_valid;
+          assign cache_req_addr [cb][j] = cache_req_reg.q.addr;
+          assign cache_req_meta [cb][j] = cache_req_reg.q.user;
+          assign cache_req_write[cb][j] = cache_req_reg.q.write;
+          assign cache_req_data [cb][j] = cache_req_reg.q.data;
+          assign cache_req_strb [cb][j] = cache_req_reg.q.strb;
+
+          assign cache_rsp_reg.p_valid = cache_rsp_valid[cb][j];
+          assign cache_rsp_reg.q_ready = cache_req_ready[cb][j];
+          assign cache_rsp_reg.p.data  = cache_rsp_data [cb][j];
+          assign cache_rsp_reg.p.user  = cache_rsp_meta [cb][j];
+
+          assign cache_rsp_reg.p.write = cache_rsp_write[cb][j];
+        end
       end else begin : gen_no_amo
         // Spill register decoupling between xbar side and cache side.
         tcdm_req_t cache_req_reg;

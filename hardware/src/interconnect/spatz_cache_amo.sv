@@ -24,6 +24,8 @@ module spatz_cache_amo
   parameter int unsigned CoreIDWidth  = 1,
   /// Tile ID width. Hart id is {tile_id, core_id}.
   parameter int unsigned TileIDWidth  = 1,
+  /// Harts behind this unit that share user.core_id (scalar ports merged by tcdm_id_remapper)
+  parameter int unsigned HartIdWidth  = 1,
   /// Cycles an LR reservation is held without its SC. Must exceed the worst-case LR->SC latency.
   parameter int unsigned ResvTimeoutCycles = 1024,
   /// Port type of the data request ports.
@@ -43,6 +45,8 @@ module spatz_cache_amo
   input   logic          rst_ni,
 
   input  tcdm_req_t      core_req_i,
+  /// Hart of core_req_i within its core complex, part of the LR reservation owner
+  input  logic [HartIdWidth-1:0] core_hart_i,
   /// Response ready in
   input  logic           core_rsp_ready_i,
   /// Resposne port.
@@ -79,6 +83,7 @@ module spatz_cache_amo
     /// to prevent any live-locking. {tile, core} is the hart id.
     logic [CoreIDWidth-1:0]  core;
     logic [TileIDWidth-1:0]  tile;
+    logic [HartIdWidth-1:0]  hart;
   } reservation_t;
   reservation_t reservation_d, reservation_q;
 
@@ -105,7 +110,8 @@ module spatz_cache_amo
   assign amo_insn     = amo_req.amo;
   assign amo_cid      = amo_req.user.core_id;
   assign amo_tid      = amo_req.user.tile_id;
-  assign amo_is_owner = (reservation_q.core == amo_cid) & (reservation_q.tile == amo_tid);
+  assign amo_is_owner = (reservation_q.core == amo_cid) & (reservation_q.tile == amo_tid) &
+                        (reservation_q.hart == core_hart_i);
   assign amo_user     = amo_req.user;
 
   always_comb begin : amo_req_comb
@@ -164,6 +170,7 @@ module spatz_cache_amo
         reservation_d.addr  = amo_req.addr;
         reservation_d.core  = amo_cid;
         reservation_d.tile  = amo_tid;
+        reservation_d.hart  = core_hart_i;
         // Reload timer on acquire only, so an LR-only loop cannot hold it forever
         if (!reservation_q.valid || resv_expired) begin
           resv_timer_d = ResvTimeoutCycles[ResvTimerWidth-1:0];

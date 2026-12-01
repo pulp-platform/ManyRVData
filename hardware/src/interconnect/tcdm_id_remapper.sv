@@ -2,196 +2,173 @@
 // Solderpad Hardware License, Version 0.51, see LICENSE for details.
 // SPDX-License-Identifier: SHL-0.51
 
-// Description: Merges N parallel TCDM requests into a single flow.
+// Description: Merges N parallel TCDM ports into a single flow.
+//
+// Requests are arbitrated round-robin and leave with a fresh user.req_id from a table of RobDepth
+// entries; each entry remembers the input port and the original req_id, so every response goes
+// back to its port with its own req_id restored. The merged port never carries two outstanding
+// requests with the same req_id, whatever the inputs send (e.g. the harts of one core complex,
+// which share user.core_id). A request waits while no table entry is free.
 //
 // Author: Diyou Shen         <dishen@iis.ee.ethz.ch>
 // Author: Matheus Cavalcante <matheusd@iis.ee.ethz.ch>
 
 `include "common_cells/registers.svh"
-`include "reqrsp_interface/typedef.svh"
+`include "common_cells/assertions.svh"
 
-module tcdm_id_remapper
-  #(
-    parameter int unsigned NumIn    = 1,
-    parameter int unsigned IdWidth  = 1,
-    parameter int unsigned RobDepth = 1,
+module tcdm_id_remapper #(
+  parameter int unsigned NumIn           = 2,
+  parameter int unsigned IdWidth         = 1,
+  parameter int unsigned RobDepth        = 2 ** IdWidth,
+  parameter type         tcdm_req_t      = logic,
+  parameter type         tcdm_rsp_t      = logic,
+  parameter type         tcdm_req_chan_t = logic,
+  parameter type         tcdm_rsp_chan_t = logic,
+  // Dependent parameters, do not override
+  parameter int unsigned InIdxWidth      = (NumIn > 1) ? $clog2(NumIn) : 1
+) (
+  input  logic                  clk_i,
+  input  logic                  rst_ni,
+  // Input ports
+  input  tcdm_req_t [NumIn-1:0] slv_req_i,
+  output tcdm_rsp_t [NumIn-1:0] slv_rsp_o,
+  input  logic      [NumIn-1:0] slv_rsp_ready_i,
+  // Merged port
+  output tcdm_req_t             mst_req_o,
+  /// Input port of mst_req_o (stable while it waits for q_ready)
+  output logic [InIdxWidth-1:0] mst_idx_o,
+  input  tcdm_rsp_t             mst_rsp_i,
+  output logic                  mst_rsp_ready_o
+);
 
-    /// Address width of the interface.
-    parameter int unsigned               AddrWidth    = 0,
-    /// Data width of the interface.
-    parameter int unsigned               DataWidth    = 0,
+  if (NumIn == 1) begin : gen_single_port
+    assign mst_req_o          = slv_req_i[0];
+    assign mst_idx_o          = '0;
+    assign slv_rsp_o[0]       = mst_rsp_i;
+    assign mst_rsp_ready_o    = slv_rsp_ready_i[0];
+  end else begin : gen_remapper
+    typedef logic [IdWidth-1:0]    id_t;
+    typedef logic [InIdxWidth-1:0] in_idx_t;
 
-    parameter type         dreq_t  = logic,
-    parameter type         user_t  = logic,
-    parameter type         drsp_t  = logic
-  ) (
-    input  logic                         clk_i,
-    input  logic                         rst_ni,
-    // Master side
-    input  dreq_t            [NumIn-1:0] slv_req_i,
-    output drsp_t            [NumIn-1:0] slv_rsp_o,
-    // Slave side
-    output dreq_t                        mst_req_o,
-    input  drsp_t                        mst_rsp_i
-  );
+    // ID table: one entry per merged req_id
+    logic    [RobDepth-1:0] id_used_d, id_used_q;
+    in_idx_t [RobDepth-1:0] id_port_d, id_port_q;
+    id_t     [RobDepth-1:0] id_orig_d, id_orig_q;
 
-  typedef logic [AddrWidth-1:0] addr_t;
-  typedef logic [DataWidth-1:0] data_t;
-  typedef logic [DataWidth/8-1:0] strb_t;
+    `FF(id_used_q, id_used_d, '0)
+    `FF(id_port_q, id_port_d, '0)
+    `FF(id_orig_q, id_orig_d, '0)
 
-  `REQRSP_TYPEDEF_REQ_CHAN_T(dreq_chan_t, addr_t, data_t, strb_t, user_t)
-  `REQRSP_TYPEDEF_RSP_CHAN_T(drsp_chan_t, data_t, user_t)
+    /////////////
+    // Request //
+    /////////////
 
-  dreq_chan_t [NumIn-1:0] req_qpayload;
-  drsp_chan_t [NumIn-1:0] rsp_ppayload;
-  logic       [NumIn-1:0] req_qvalid, req_qready;
-  logic       [NumIn-1:0] rsp_pvalid, rsp_pready;
+    tcdm_req_chan_t [NumIn-1:0] in_q;
+    logic           [NumIn-1:0] in_q_valid, in_q_ready;
 
-
-  for (genvar port = 0; port < NumIn; port ++) begin
-    // Unpack the inputs for easier assignment
-    assign req_qpayload[port]      = slv_req_i[port].q;
-    assign req_qvalid[port]        = slv_req_i[port].q_valid;
-    assign slv_rsp_o[port].q_ready = req_qready[port];
-
-    assign slv_rsp_o[port].p       = rsp_ppayload[port];
-    assign slv_rsp_o[port].p_valid = rsp_pvalid[port];
-    assign rsp_pready[port]        = slv_req_i[port].p_ready;
-  end 
-
-
-
-  if (NumIn == 1) begin: gen_single_port
-    assign mst_req_o.q       = req_qpayload;
-    assign mst_req_o.q_valid = req_qvalid;
-    assign mst_req_o.p_ready = rsp_pready;
-
-
-    assign rsp_ppayload      = mst_rsp_i.p;
-    assign rsp_pvalid        = mst_rsp_i.p_valid;
-    assign req_qready        = mst_rsp_i.q_ready;
-
-  end: gen_single_port else begin: gen_remapper
-    dreq_chan_t req;
-    logic       req_valid;
-    logic       req_ready;
-
-    // ROB transaction ID type and signal
-    typedef logic [IdWidth-1:0] meta_id_t;
-    meta_id_t   next_id;
-    logic       no_free_id;
-
-    // Lock the output id if the request has not been taken yet
-    logic       id_lock_d, id_lock_q;
-
-    // Port ID type and signal
-    typedef logic [cf_math_pkg::idx_width(NumIn)-1:0] id_t;
-    id_t id;
-
-    meta_id_t [RobDepth-1:0] remapped_id_q,       remapped_id_d;
-    logic     [RobDepth-1:0] remapped_id_valid_q, remapped_id_valid_d;
-    id_t      [RobDepth-1:0] id_q, id_d;
-
-    `FF(remapped_id_q, remapped_id_d, '0)
-    `FF(remapped_id_valid_q, remapped_id_valid_d, '0)
-    `FF(id_q, id_d, '0)
-    `FF(id_lock_q, id_lock_d, '0)
-
-    lzc #(
-      .WIDTH(RobDepth)
-    ) i_next_id_lzc (
-      .in_i   (~remapped_id_valid_q),
-      .cnt_o  (next_id             ),
-      .empty_o(no_free_id          )
-    );
-
-    always_comb begin
-      // Maintain state
-      remapped_id_d       = remapped_id_q;
-      remapped_id_valid_d = remapped_id_valid_q;
-      id_d                = id_q;
-      id_lock_d           = id_lock_q;
-
-      if (mst_req_o.q_valid && !mst_rsp_i.q_ready) begin
-        // valid but not ready, we need to keep the id unchanged
-        id_lock_d         = 1'b1;
-      end
-
-      // Did we get a new request?
-      if (mst_req_o.q_valid && mst_rsp_i.q_ready) begin
-        if (id_lock_q) begin
-          // the outstanding ID is already stored in req
-          remapped_id_d[req.user.req_id]        = req.user.req_id;
-          remapped_id_valid_d[req.user.req_id]  = 1'b1;
-          id_d[req.user.req_id]                 = id;
-          id_lock_d                    = 1'b0;
-        end else begin
-          remapped_id_d[next_id]       = req.user.req_id;
-          remapped_id_valid_d[next_id] = 1'b1;
-          id_d[next_id]                = id;
-        end
-      end
-
-      // Did we sent a new response?
-      if (mst_rsp_i.p_valid && mst_req_o.p_ready)
-        remapped_id_valid_d[mst_rsp_i.p.user.req_id] = 1'b0;
+    for (genvar p = 0; p < NumIn; p++) begin : gen_in_unpack
+      assign in_q[p]       = slv_req_i[p].q;
+      assign in_q_valid[p] = slv_req_i[p].q_valid;
     end
 
-    ///////////////
-    //  Request  //
-    ///////////////
+    tcdm_req_chan_t arb_q;
+    logic           arb_valid, arb_ready;
+    in_idx_t        arb_idx;
 
     rr_arb_tree #(
-      .NumIn     (NumIn   ),
-      .DataType  (dreq_chan_t  ),
-      .AxiVldRdy (1'b1    ),
-      .LockIn    (1'b1    )
-    ) i_arbiter (
-      .clk_i  (clk_i        ),
-      .rst_ni (rst_ni       ),
-      .flush_i(1'b0         ),
-      .rr_i   ('0           ),
-      .req_i  (req_qvalid   ),
-      .gnt_o  (req_qready   ),
-      .data_i (req_qpayload ),
-      .gnt_i  (req_ready    ),
-      .req_o  (req_valid    ),
-      .data_o (req          ),
-      .idx_o  (id           )
+      .NumIn     (NumIn          ),
+      .DataType  (tcdm_req_chan_t),
+      .AxiVldRdy (1'b1           ),
+      .LockIn    (1'b1           )
+    ) i_req_arb (
+      .clk_i  (clk_i     ),
+      .rst_ni (rst_ni    ),
+      .flush_i(1'b0      ),
+      .rr_i   ('0        ),
+      .req_i  (in_q_valid),
+      .gnt_o  (in_q_ready),
+      .data_i (in_q      ),
+      .gnt_i  (arb_ready ),
+      .req_o  (arb_valid ),
+      .data_o (arb_q     ),
+      .idx_o  (arb_idx   )
     );
 
-    always_comb begin
-      // Ready if upstream is ready and we have a free id
-      mst_req_o.q_valid = req_valid && !no_free_id;
-      req_ready         = mst_rsp_i.q_ready && !no_free_id;
+    // Lowest free entry. A request that waits for q_ready keeps the req_id it was offered with:
+    // entries are only taken by this port, so the held one stays free until the handshake.
+    logic [$clog2(RobDepth)-1:0] free_entry;
+    id_t                         free_id, id_sel, id_held_q;
+    logic                        no_free_id, hold_d, hold_q;
 
-      // Forward the request payload
-      mst_req_o.q    = req;
-      if (!id_lock_q)
-        mst_req_o.q.user.req_id = next_id;
+    lzc #(
+      .WIDTH(RobDepth),
+      .MODE (1'b0    )
+    ) i_free_id_lzc (
+      .in_i   (~id_used_q),
+      .cnt_o  (free_entry),
+      .empty_o(no_free_id)
+    );
+
+    assign free_id   = id_t'(free_entry);
+    assign id_sel    = hold_q ? id_held_q : free_id;
+    assign mst_idx_o = arb_idx;
+
+    always_comb begin : req_comb
+      mst_req_o.q             = arb_q;
+      mst_req_o.q.user.req_id = id_sel;
+      mst_req_o.q_valid       = arb_valid & (hold_q | ~no_free_id);
+      arb_ready               = mst_rsp_i.q_ready & (hold_q | ~no_free_id);
     end
 
-    ////////////////
-    //  Response  //
-    ////////////////
+    assign hold_d = mst_req_o.q_valid & ~mst_rsp_i.q_ready;
 
-    stream_demux #(
-      .N_OUP(NumIn)
-    ) i_response_demux (
-      .inp_valid_i(mst_rsp_i.p_valid    ),
-      .inp_ready_o(mst_req_o.p_ready    ),
-      .oup_sel_i  (id_q[mst_rsp_i.p.user.req_id] ),
-      .oup_ready_i(rsp_pready           ),
-      .oup_valid_o(rsp_pvalid           )
-    );
+    `FF(hold_q, hold_d, 1'b0)
+    `FFL(id_held_q, id_sel, mst_req_o.q_valid, '0)
 
-    always_comb begin
-      for (int port = 0; port < NumIn; port++) begin
-        // Pass the payload
-        rsp_ppayload[port]    = mst_rsp_i.p;
-        rsp_ppayload[port].user.req_id = remapped_id_q[mst_rsp_i.p.user.req_id];
+    //////////////
+    // Response //
+    //////////////
+
+    id_t     rsp_id;
+    in_idx_t rsp_port;
+
+    assign rsp_id   = mst_rsp_i.p.user.req_id;
+    assign rsp_port = id_port_q[rsp_id];
+
+    always_comb begin : rsp_comb
+      mst_rsp_ready_o = 1'b0;
+      for (int unsigned p = 0; p < NumIn; p++) begin
+        slv_rsp_o[p].p             = mst_rsp_i.p;
+        slv_rsp_o[p].p.user.req_id = id_orig_q[rsp_id];
+        slv_rsp_o[p].p_valid       = mst_rsp_i.p_valid & (rsp_port == in_idx_t'(p));
+        slv_rsp_o[p].q_ready       = in_q_ready[p];
+        if (rsp_port == in_idx_t'(p)) begin
+          mst_rsp_ready_o = slv_rsp_ready_i[p];
+        end
       end
     end
-  end: gen_remapper
 
-endmodule: tcdm_id_remapper
+    //////////////
+    // ID table //
+    //////////////
+
+    always_comb begin : id_table_comb
+      id_used_d = id_used_q;
+      id_port_d = id_port_q;
+      id_orig_d = id_orig_q;
+      if (mst_rsp_i.p_valid && mst_rsp_ready_o) begin
+        id_used_d[rsp_id] = 1'b0;
+      end
+      if (mst_req_o.q_valid && mst_rsp_i.q_ready) begin
+        id_used_d[id_sel] = 1'b1;
+        id_port_d[id_sel] = arb_idx;
+        id_orig_d[id_sel] = arb_q.user.req_id;
+      end
+    end
+
+    `ASSERT_INIT(IdWidthMatch, IdWidth == $bits(arb_q.user.req_id))
+    `ASSERT_INIT(RobDepthFits, RobDepth <= 2 ** IdWidth && RobDepth > 1)
+    `ASSERT(RspIdUsed, mst_rsp_i.p_valid |-> id_used_q[rsp_id])
+  end
+
+endmodule
