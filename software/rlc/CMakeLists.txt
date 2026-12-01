@@ -576,3 +576,20 @@ add_spatz_test_rlc(multi_producer_single_consumer_double_linked_list multi_produ
 add_snitch_test(multi_producer_single_consumer_double_linked_list_M48_N800_K300_sc multi_producer_single_consumer_double_linked_list/main.c)
 target_link_libraries(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_producer_single_consumer_double_linked_list_M48_N800_K300_sc benchmark spin_lock mcs_lock ${SNITCH_RUNTIME})
 target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_producer_single_consumer_double_linked_list_M48_N800_K300_sc PUBLIC DATAHEADER="data/data_48_800_300.h" RLC_SELF_CHECK=1)
+
+# --- Dual-scalar comparison (twice the scalar harts per Spatz) ---------------
+# Core ids in the headers are hart ids: on a dual-scalar build harts 2c and 2c+1 share Spatz c.
+# Same Spatz count on both configs: p2c2 on cachepool_fpu_4g (4 cores) against p4c4i on
+# cachepool_dual_fpu_4g (8 harts, 4 Spatz; a producer and a consumer on every Spatz). Payload
+# and SN self-check on (after the timed region).
+macro(add_rlc_dual layout param1 param2 param3)
+    set(target_name ${RLC_T}_M${param1}_N${param2}_K${param3}_${layout}_dual)
+    add_snitch_test(${target_name} ${RLC_T}/main.c)
+    target_link_libraries(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}${target_name} benchmark spin_lock mcs_lock ${SNITCH_RUNTIME})
+    target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}${target_name} PUBLIC
+        DATAHEADER="data/data_${param1}_${param2}_${param3}_${layout}.h" RLC_SELF_CHECK=1 ${ARGN})
+endmacro()
+foreach(rlc_layout p2c2 p4c4i)
+    add_rlc_dual(${rlc_layout} 48 800 300)
+    add_rlc_dual(${rlc_layout} 1 1350 100)
+endforeach()

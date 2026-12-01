@@ -24,6 +24,7 @@
 
 /* Spinlock acquire/release helpers */
 static inline void printf_lock_acquire(volatile int *lock) {
+    RLC_WD(RLC_WD_PRINTF, lock, 0);
     while (__sync_lock_test_and_set(lock, 1)) { delay(20); }
 }
 

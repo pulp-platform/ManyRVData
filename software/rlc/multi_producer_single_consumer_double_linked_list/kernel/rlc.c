@@ -143,31 +143,55 @@ static inline void memprint32(const void *a, const void *b, size_t len_bytes) {
    [64,128) is rewritten on the SRC side by rlc_send_pkt AFTER the payload copy
    (traffic modeling), so tgt legitimately has the pre-rewrite content there. */
 #ifdef RLC_SELF_CHECK
-void self_check(const pdcp_pkg_t *meta, int size) {
+/* Payload check of packets rank, rank + nranks, ...: returns the number of mismatching packets
+   and prints the first few. */
+int self_check(const pdcp_pkg_t *meta, int size, unsigned int rank, unsigned int nranks) {
     uint32_t core_id = snrt_cluster_core_idx();
-    int npass = 0, nfail = 0;
-    for (int i = 0; i < size; i++) {
+    int nfail = 0;
+    for (int i = (int)rank; i < size; i += (int)nranks) {
         const uint8_t *src = (const uint8_t *)(uintptr_t)meta[i].src_addr;
         const uint8_t *tgt = (const uint8_t *)(uintptr_t)meta[i].tgt_addr;
         size_t len = meta[i].pkg_length;
         size_t first_bad = len; /* len == match */
-        for (size_t off = 4; off < len && first_bad == len; off++) {
-            if (off >= 64 && off < 128) continue; /* post-copy src rewrite, see above */
+        /* Word compare (both buffers are 4-byte aligned, PDU_STRIDE): a byte loop over the whole
+           run takes millions of cycles on RTL. Bytes of the last partial word are compared alone. */
+        const uint32_t *src32 = (const uint32_t *)src, *tgt32 = (const uint32_t *)tgt;
+        for (size_t w = 1; w < len / 4 && first_bad == len; w++) {
+            if (w == 16) w = 32; /* post-copy src rewrite, see above */
+            if (w < len / 4 && src32[w] != tgt32[w]) first_bad = 4 * w;
+        }
+        for (size_t off = len & ~(size_t)3; off < len && first_bad == len; off++) {
             if (src[off] != tgt[off]) first_bad = off;
         }
-        if (first_bad == len) {
-            npass++;
-        } else {
-            nfail++;
-            DEBUG_PRINTF_LOCK_ACQUIRE(&printf_lock);
-            DEBUG_PRINTF("[core %u][self test] FAIL pkg_num = %d user = %d, first mismatch @%d\n",
+        if (first_bad != len && nfail++ < 4) {
+            printf_lock_acquire(&printf_lock);
+            printf("[core %u][self test] FAIL pkg_num = %d user = %d, first mismatch @%d\n",
                 core_id, i, meta[i].user_id, (int)first_bad);
-            DEBUG_PRINTF_LOCK_RELEASE(&printf_lock);
+            printf_lock_release(&printf_lock);
         }
     }
-    DEBUG_PRINTF_LOCK_ACQUIRE(&printf_lock);
-    DEBUG_PRINTF("[core %u][self test] SUMMARY: %d/%d pass, %d fail\n", core_id, npass, size, nfail);
-    DEBUG_PRINTF_LOCK_RELEASE(&printf_lock);
+    return nfail;
+}
+
+/* SN check (one core): the SNs in word 0 of an entity's PDUs must be 0 .. n_u - 1 once each,
+   checked through their count, range and sum. Returns the number of entities that fail. */
+static uint32_t sn_cnt[NUM_USERS], sn_sum[NUM_USERS];
+static int sn_check(const pdcp_pkg_t *meta, int size) {
+    int nbad = 0;
+    for (unsigned int u = 0; u < NUM_USERS; u++) sn_cnt[u] = sn_sum[u] = 0;
+    for (int i = 0; i < size; i++) {
+        const uint32_t sn = *(const volatile uint32_t *)(uintptr_t)meta[i].tgt_addr;
+        const uint32_t u = meta[i].user_id;
+        sn_cnt[u]++;
+        sn_sum[u] += (sn < (uint32_t)size) ? sn : 0x10000u;
+    }
+    for (unsigned int u = 0; u < NUM_USERS; u++) {
+        if (sn_sum[u] != sn_cnt[u] * (sn_cnt[u] - 1u) / 2u) {
+            if (nbad++ < 4) printf("[self test] SN FAIL user = %u: %u PDUs, SN sum %u\n",
+                                   u, sn_cnt[u], sn_sum[u]);
+        }
+    }
+    return nbad;
 }
 #endif
 
@@ -768,11 +792,14 @@ static int rlc_send_pkt(const unsigned int core_id, rlc_context_t *ctx, TestData
 #if (PDU_SIZE == 1360)
         vector_memcpy32_1360B_opt_with_header(node->tgt, node->data, sn);
 #else
-        // Generic path (e.g. 810-byte PDUs): word-vector copy (bases are
-        // 4-aligned by PDU_STRIDE; the tail switch handles the odd bytes),
-        // then the SN overwrites the first header word of the target.
-        vector_memcpy32_m8_m4_general_opt(node->tgt, node->data, node->data_size);
+        // Generic path (e.g. 810-byte PDUs): the SN goes into the first header
+        // word, the word-vector copy (bases 4-aligned by PDU_STRIDE; the tail
+        // switch handles the odd bytes) writes the rest. No word is written by
+        // both: a scalar store and a vector store to one word are not ordered,
+        // and on dual-thread builds the vector copy landed after the SN.
         *(volatile uint32_t *)node->tgt = sn;
+        vector_memcpy32_m8_m4_general_opt((uint8_t *)node->tgt + 4, (const uint8_t *)node->data + 4,
+                                          node->data_size - 4);
 #endif
         // timer_mv_1 = benchmark_get_cycle();
 
@@ -922,6 +949,7 @@ static void consumer(const unsigned int core_id) {
             if (!sent) { u += stride; if (u >= NUM_USERS) u = first; }
         } while (!sent && u != cursor);
         if (sent) { u += stride; if (u >= NUM_USERS) u = first; cursor = u; }
+        RLC_WD(RLC_WD_CONS, cursor, sent);
 #if RLC_PROBE
         if (sent) probe_ph = PERF_PROBE_PHASE_EXECUTE;   /* rlc_send_pkt stored it */
         else RLC_PROBE_PHASE_TO(probe_ph, PERF_PROBE_PHASE_IDLE);
@@ -1156,6 +1184,7 @@ static void pkt_production_and_recycle(const unsigned int core_id)
 #if RLC_PROBE
         RLC_PROBE_PHASE_TO(probe_ph, this_core_done ? PERF_PROBE_PHASE_DONE : PERF_PROBE_PHASE_RECEIVE);
 #endif
+        RLC_WD(RLC_WD_PROD, this_core_done, 1);
         if (!this_core_done) {
             if (producer(core_id) < 0) {
                 this_core_done = 1;
@@ -1197,11 +1226,54 @@ static void pkt_production_and_recycle(const unsigned int core_id)
 /* Non-zero once a compiled-in result check failed; written and read by core 0 only.
    rlc_start() returns it so the failure reaches the EOC exit code. */
 static uint32_t rlc_check_failed;
+#if defined(RLC_SELF_CHECK) && !RLC_UL_MODE
+/* Payload mismatches summed over the checking cores. */
+static _Atomic uint32_t rlc_payload_fails;
+#endif
 
 /* cluster_entry() dispatches behavior based on core_id: cores listed in
    producer_core_ids/consumer_core_ids (see the generated data header) run
    the RLC kernel; any other core stays idle for this run and just reaches
    the shared barrier below. */
+#if RLC_WATCHDOG
+/* Watchdog monitor (an idle hart): prints every kernel hart's state once no progress counter has
+   moved for RLC_WD_WINDOW cycles, again after each further stalled window up to three times, and
+   returns once every kernel hart has reached the end barrier. */
+static void rlc_wd_monitor(void) {
+    uint32_t last[RLC_WD_HARTS] = {0};
+    uint32_t stalled = 0, reports = 0;
+    for (;;) {
+        const uint32_t t0 = benchmark_get_cycle();
+        while (benchmark_get_cycle() - t0 < RLC_WD_WINDOW) { }
+        int moved = 0, ended = 1;
+        for (uint32_t h = 0; h < RLC_WD_HARTS; h++) {
+            if (!rlc_is_producer(h) && !rlc_is_consumer(h)) continue;
+            const uint32_t c = rlc_wd[h].count;
+            if (c != last[h]) moved = 1;
+            last[h] = c;
+            if (rlc_wd[h].phase != RLC_WD_END) ended = 0;
+        }
+        if (ended) return;
+        stalled = moved ? 0 : stalled + 1;
+        if (stalled && reports < 3) {
+            reports++;
+            printf("[WD] no progress for %u cycles at %u, producer_done=%u\n",
+                   (unsigned)(stalled * RLC_WD_WINDOW), (unsigned)benchmark_get_cycle(),
+                   (unsigned)atomic_load_explicit(&producer_done, memory_order_relaxed));
+            for (uint32_t h = 0; h < RLC_WD_HARTS; h++) {
+                if (!rlc_is_producer(h) && !rlc_is_consumer(h)) continue;
+                printf("[WD] hart %u %s phase=%u info=0x%x count=%u\n", (unsigned)h,
+                       rlc_is_producer(h) ? "P" : "C", (unsigned)rlc_wd[h].phase,
+                       (unsigned)rlc_wd[h].info, (unsigned)rlc_wd[h].count);
+            }
+            for (unsigned int u = 0; u < NUM_USERS && u < 4; u++) {
+                printf("[WD] user %u sduNum=%d\n", u, (int)rlc_ctx[u].list.sduNum);
+            }
+        }
+    }
+}
+#endif
+
 void cluster_entry(const unsigned int core_id) {
     uint32_t timer_0, timer_1;
     perf_probe_init();
@@ -1225,11 +1297,19 @@ void cluster_entry(const unsigned int core_id) {
     } else if (is_consumer) {
         consumer(core_id);
     } /* else: idle core for this run, falls through to the barrier */
+#if RLC_WATCHDOG
+    else if (core_id == RLC_WD_MONITOR) {
+        rlc_wd_monitor();
+    }
+    if (is_producer || is_consumer) RLC_WD(RLC_WD_END, 0, 1);
+#endif
 
 #if RLC_PROBE
     if (is_producer || is_consumer) perf_probe_phase(PERF_PROBE_PHASE_BARRIER);
 #endif
     snrt_cluster_hw_barrier(); // this can trigger Misaligned Load exception
+    /* End of the timed region for every core: the checks below are not part of the kernel. */
+    timer_1 = benchmark_get_cycle();
 
 #if RLC_TB_MODE == RLC_TB_MODE_AM
     /* The legacy self_check compares the per-descriptor destinations, which
@@ -1240,9 +1320,29 @@ void cluster_entry(const unsigned int core_id) {
     }
 #elif defined(RLC_SELF_CHECK) && !RLC_UL_MODE
     /* All sends are complete and tgt buffers are stable here. The uplink never
-       writes the tgt buffers; it reports its own verdict below. */
-    if (core_id == 0) {
-        self_check(pdcp_pkgs, NUM_PKGS);
+       writes the tgt buffers; it reports its own verdict below. Every kernel core checks a share
+       of the packets (one core took over 12M cycles for TC2), core 0 adds the SN check. */
+    {
+#if RLC_CORE_LISTS
+        const unsigned int rank = core_index_in_list(core_id, rlc_kernel_core_ids, NUM_RLC_KERNEL_CORES);
+        const unsigned int nranks = NUM_RLC_KERNEL_CORES;
+#else
+        const unsigned int rank = core_id, nranks = 1u;
+#endif
+        if (rank < nranks) {
+            const int nfail = self_check(pdcp_pkgs, NUM_PKGS, rank, nranks);
+            atomic_fetch_add_explicit(&rlc_payload_fails, (uint32_t)nfail, memory_order_relaxed);
+        }
+        snrt_cluster_hw_barrier();
+        if (core_id == 0) {
+            const uint32_t nfail = atomic_load_explicit(&rlc_payload_fails, memory_order_relaxed);
+            const int nsn = sn_check(pdcp_pkgs, NUM_PKGS);
+            printf_lock_acquire(&printf_lock);
+            printf("[self test] SUMMARY: %u/%u payloads pass, %d entities with bad SNs\n",
+                   (unsigned)(NUM_PKGS - nfail), (unsigned)NUM_PKGS, nsn);
+            printf_lock_release(&printf_lock);
+            rlc_check_failed |= (nfail != 0 || nsn != 0);
+        }
     }
 #endif
 #if RLC_UL_MODE
@@ -1255,8 +1355,6 @@ void cluster_entry(const unsigned int core_id) {
         perf_probe(PROBE_EVT_KERNEL_END, 0u);
         stop_kernel();
     }
-
-    timer_1 = benchmark_get_cycle();
 
     // printf is slow -- only cores that actually ran the kernel print
     // their timing; idle cores skip it entirely.

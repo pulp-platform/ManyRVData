@@ -30,7 +30,9 @@
 
 /* Simple spinlock functions using GCC built‑ins */
 static inline void mm_lock_acquire(volatile int *lock) {
+    RLC_WD(RLC_WD_MM, lock, 0);
     while (__sync_lock_test_and_set(lock, 1)) { delay(20); }
+    RLC_WD(RLC_WD_MM, lock, 1);
 }
 
 static inline void mm_lock_release(volatile int *lock) {
