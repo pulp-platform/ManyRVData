@@ -109,7 +109,7 @@ packages:
     - obi
     - register_interface
   insitu-cache:
-    revision: b1d6617d2fe3fc29a01a86ab4bab592e615d0d20
+    revision: d30334087dee52f8e39d505738c3c36c92e3b0d6
     version: null
     source:
       Git: https://github.com/pulp-platform/Insitu-Cache.git
@@ -150,7 +150,7 @@ packages:
     dependencies:
     - tech_cells_generic
   spatz:
-    revision: f574402d29ed54f2dbede81099419889575c4584
+    revision: e4261975934a0ae6f8ad9a6f8ed8cc3031fadd85
     version: null
     source:
       Git: https://github.com/pulp-platform/spatz.git

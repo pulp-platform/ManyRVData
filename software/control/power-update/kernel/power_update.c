@@ -41,8 +41,18 @@ static inline int32_t pu_inv(int32_t g) {
   return g <= 100 ? pu_inv_tab[g] : 0;
 }
 
+// e32 elements of one LMUL-4 register group. A dual-thread Spatz halves it while its lock is free,
+// so pu_set_vlmax reads it in the mode the update runs in.
+static unsigned int pu_vlmax = UV_VLMAX;
+
+void pu_set_vlmax(void) {
+  unsigned int vl;
+  asm volatile("vsetvli %0, %1, e32, m4, ta, ma" : "=r"(vl) : "r"(4 * UV_VLMAX));
+  pu_vlmax = vl;
+}
+
 static inline unsigned int pu_vl(unsigned int n) {
-  unsigned int avl = n < UV_VLMAX ? n : UV_VLMAX;
+  unsigned int avl = n < pu_vlmax ? n : pu_vlmax;
   unsigned int vl;
   asm volatile("vsetvli %0, %1, e32, m4, ta, ma" : "=r"(vl) : "r"(avl));
   return vl;

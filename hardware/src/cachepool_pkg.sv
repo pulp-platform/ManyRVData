@@ -49,6 +49,26 @@ package cachepool_pkg;
   // Whole-build choice, not per-tile; default 1 until config.mk wires a real value through.
   localparam int unsigned NumScalarPerCC = `ifdef NUM_SCALAR_PER_CC `NUM_SCALAR_PER_CC `else 1 `endif;
 
+  // Dual-thread Spatz in cachepool_cc_dual: the VRF is split between the two harts while the
+  // Spatz lock is free
+  localparam bit SpatzDualThread = `ifdef SPATZ_DUAL_THREAD `SPATZ_DUAL_THREAD `else 0 `endif;
+
+  // Depth of each hart's offload request FIFO (cachepool_acc_cut)
+  localparam int unsigned SpatzOffloadDepth = `ifdef SPATZ_OFFLOAD_DEPTH `SPATZ_OFFLOAD_DEPTH `else 2 `endif;
+
+  // Free-mode thread picker of a dual-thread Spatz (acc_mux), `spatz_picker` in the config
+  typedef enum int unsigned {
+    PickerRoundRobin = 0,
+    PickerWeighted   = 1,
+    PickerUnitAware  = 2
+  } spatz_picker_e;
+
+  localparam spatz_picker_e SpatzPicker =
+    spatz_picker_e'(`ifdef SPATZ_PICKER `SPATZ_PICKER `else PickerRoundRobin `endif);
+  // Weighted round-robin: grants per turn of thread 0 / 1
+  localparam int unsigned SpatzWrrWeight0 = `ifdef SPATZ_WRR_WEIGHT0 `SPATZ_WRR_WEIGHT0 `else 1 `endif;
+  localparam int unsigned SpatzWrrWeight1 = `ifdef SPATZ_WRR_WEIGHT1 `SPATZ_WRR_WEIGHT1 `else 1 `endif;
+
   // Total hart count (NumCC CC-slots x NumScalarPerCC harts each) -- use for
   // per-hart addressing; use NumCC for CC/Spatz-slot units (tile/group size).
   localparam int unsigned NumCores = NumCC * NumScalarPerCC;
@@ -490,7 +510,8 @@ package cachepool_pkg;
                                                (L1FoldWayGroup != 0) ? L1FoldWayGroup :
                                                (L1AssoPerCtrl >= 4)  ? 4 : 2;
   localparam int unsigned L1CoalDataWidth    = L1LineWidth / L1PartSplit;
-  localparam int unsigned L1CoalPorts        = (NrTCDMPortsPerCore - 1)
+  // The scalar ports (one per hart) bypass the coalescer
+  localparam int unsigned L1CoalPorts        = (NrTCDMPortsPerCore - NumScalarPerCC)
                                              * (L1SkewedFolded ? 1 : L1CoalFactor);
   localparam int unsigned L1PartIdxWidth     = (L1PartSplit > 1) ? $clog2(L1PartSplit) : 1;
   // part_idx + id + bypass_coalescer + per port {hitmap, ofsts, infos}

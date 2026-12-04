@@ -10,6 +10,11 @@
 //      its rows and the best key of every column, then a cluster barrier.
 //   2. Core 0 merges the cores' column keys and scans the free columns.
 //
+// DUAL_HART=0: the primary hart of each active core runs with the Spatz lock held (full VRF).
+// DUAL_HART=1: both harts of each active core split its rows, each with its own column keys;
+// without the lock on a dual-thread Spatz (two threads, each on half of the VRF), else each hart
+// locks around its rows.
+//
 // Runs NUM_RUNS times (cold, then hot L1). All cores of the cluster check the Gain
 // matrix against the golden model; core 0 checks the winner.
 //
@@ -18,6 +23,7 @@
 
 #include <benchmark.h>
 #include <snrt.h>
+#include <spatz_lock.h>
 #include <stdio.h>
 
 #include DATAHEADER
@@ -27,6 +33,24 @@
 #define ACTIVE_CORES 1
 #endif
 
+#ifndef DUAL_HART
+#define DUAL_HART 0
+#endif
+
+#if DUAL_HART && SNRT_NUM_SCALAR_PER_CORE != 2
+#error "DUAL_HART needs a dual-scalar configuration"
+#endif
+
+#ifndef SNRT_SPATZ_DUAL_THREAD
+#define SNRT_SPATZ_DUAL_THREAD 0
+#endif
+
+// Without the dual thread, the two harts of a core share one set of vector registers and CSRs
+#define LOCK_EACH (DUAL_HART && !SNRT_SPATZ_DUAL_THREAD)
+
+// Harts that compute Gain rows, each with its own column keys
+#define WORKERS (ACTIVE_CORES * (DUAL_HART ? 2 : 1))
+
 #define NUM_RUNS 3
 #define MAX_CORES 1024
 #define IPU_LANES 4
@@ -34,7 +58,7 @@
 // vsra, vmacc, vadd, vsra, vsll, vadd, vmax
 #define GAIN_OPS 21
 
-static int32_t colkey[ACTIVE_CORES][CTRL_N]
+static int32_t colkey[WORKERS][CTRL_N]
     __attribute__((section(".data"), aligned(64)));
 static int errors[MAX_CORES] __attribute__((section(".data")));
 static unsigned int cycles[NUM_RUNS][2] __attribute__((section(".data")));
@@ -54,10 +78,19 @@ static unsigned int util(unsigned int ops, unsigned int cycles,
 int main() {
   const unsigned int cid = snrt_cluster_vpu_idx();
   const unsigned int num_cores = snrt_cluster_vpu_num();
-  const int active = snrt_cluster_is_primary() && cid < ACTIVE_CORES;
+  const unsigned int hart = !snrt_cluster_is_primary();
+  const int active = cid < ACTIVE_CORES && (hart == 0 || DUAL_HART);
+  // Phase 2, the timing and the report run on one hart
+  const int lead = cid == 0 && hart == 0;
+  // With DUAL_HART, hart h of core c is worker 2c + h: the core's rows split between its harts
+  const unsigned int wid = DUAL_HART ? 2 * cid + hart : cid;
   unsigned int r0, r1;
-  split(CTRL_M, cid, ACTIVE_CORES, &r0, &r1);
+  split(CTRL_M, wid, WORKERS, &r0, &r1);
   int w = -1, k = -1, best = -1;
+
+  snrt_cluster_hw_barrier();
+  if (active && !DUAL_HART)
+    spatz_lock_acquire();
 
   // Not unrolled: every run executes the same (warm) instructions
 #pragma clang loop unroll(disable)
@@ -67,16 +100,24 @@ int main() {
 
     // Phase 1: Gain of this core's rows and its column-best keys
     if (active) {
-      gain_rows(ctrl_gain, colkey[cid], ctrl_P, ctrl_G, r0, r1, CTRL_N);
+      if (LOCK_EACH)
+        spatz_lock_acquire();
+      gain_rows(ctrl_gain, colkey[wid], ctrl_P, ctrl_G, r0, r1, CTRL_N);
       snrt_fence_spatz();
+      if (LOCK_EACH)
+        spatz_lock_release();
     }
     snrt_cluster_hw_barrier();
     unsigned int t1 = benchmark_get_cycle();
 
     // Phase 2: merge the column keys and pick the winner
-    if (cid == 0) {
-      int32_t key = gain_select(&colkey[0][0], ctrl_res_alloc, ACTIVE_CORES,
+    if (lead) {
+      if (LOCK_EACH)
+        spatz_lock_acquire();
+      int32_t key = gain_select(&colkey[0][0], ctrl_res_alloc, WORKERS,
                                 CTRL_N, &k);
+      if (LOCK_EACH)
+        spatz_lock_release();
       best = key >> KEY_USER_BITS;
       w = (1 << KEY_USER_BITS) - 1 - (key & ((1 << KEY_USER_BITS) - 1));
       unsigned int t2 = benchmark_get_cycle();
@@ -88,11 +129,17 @@ int main() {
     snrt_cluster_hw_barrier();
   }
 
+  if (active && !DUAL_HART)
+    spatz_lock_release();
+
   // Printed after all runs, so that no run starts while the UART drains
-  if (cid == 0) {
+  if (lead) {
     for (int run = 0; run < NUM_RUNS; ++run) {
-      printf("run %d (%s): %u cores, M %u N %u\n", run, run ? "hot" : "cold",
-             ACTIVE_CORES, CTRL_M, CTRL_N);
+      printf("run %d (%s): %u cores, M %u N %u, %s\n", run, run ? "hot" : "cold",
+             ACTIVE_CORES, CTRL_M, CTRL_N,
+             !DUAL_HART       ? "one hart per core, Spatz lock"
+             : LOCK_EACH      ? "two harts per core, Spatz lock per call"
+                              : "two harts per core, no Spatz lock");
       printf("  gain %u cycles, IPU util %u permille\n", cycles[run][0],
              util(GAIN_OPS * CTRL_M * CTRL_N, cycles[run][0], ACTIVE_CORES));
       printf("  select %u cycles, total %u cycles\n", cycles[run][1],
@@ -119,7 +166,7 @@ int main() {
   snrt_cluster_hw_barrier();
 
   int total = 0;
-  if (cid == 0) {
+  if (lead) {
     for (unsigned int c = 0; c < num_cores; ++c) {
       if (errors[c])
         printf("core %u: %d Gain mismatches\n", c, errors[c]);

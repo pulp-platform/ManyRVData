@@ -370,6 +370,12 @@ CACHEPOOL_DEFS += -DSPATZ_NUM_IPU=$(spatz_num_ipu)
 CACHEPOOL_DEFS += -DSPATZ_MAX_TRANS=$(spatz_max_trans)
 CACHEPOOL_DEFS += -DSNITCH_MAX_TRANS=$(snitch_max_trans)
 CACHEPOOL_DEFS += -DNUM_SCALAR_PER_CC=$(num_scalar_per_core)
+CACHEPOOL_DEFS += -DSPATZ_DUAL_THREAD=$(spatz_dual_thread)
+CACHEPOOL_DEFS += -DSPATZ_OFFLOAD_DEPTH=$(spatz_offload_depth)
+SPATZ_PICKER_ID := $(if $(filter round-robin,$(spatz_picker)),0,$(if $(filter weighted,$(spatz_picker)),1,$(if $(filter unit-aware,$(spatz_picker)),2,$(error spatz_picker must be round-robin, weighted or unit-aware, got '$(spatz_picker)'))))
+CACHEPOOL_DEFS += -DSPATZ_PICKER=$(SPATZ_PICKER_ID)
+CACHEPOOL_DEFS += -DSPATZ_WRR_WEIGHT0=$(spatz_wrr_weight0)
+CACHEPOOL_DEFS += -DSPATZ_WRR_WEIGHT1=$(spatz_wrr_weight1)
 ifeq ($(num_scalar_per_core),2)
 CACHEPOOL_DEFS += -DCACHEPOOL_DUAL_CC
 endif
@@ -416,6 +422,9 @@ VLOG_DEFS += -DNOC_PROFILING
 endif
 
 ENABLE_CACHEPOOL_TESTS ?= 1
+
+# Build every RLC test (software/rlc); by default only the CI regressions are built
+rlc_all ?= 0
 
 # Bender targets
 VSIM_BENDER += -t test -t rtl -t simulation -t spatz -t cachepool_test -t cachepool
@@ -466,8 +475,17 @@ $(BANDWIDTH_DATA): $(TESTS_DIR)/bandwidth/script/data.json \
                    $(TESTS_DIR)/bandwidth/script/gen_data.py
 	$(PYTHON) $(TESTS_DIR)/bandwidth/script/gen_data.py -c $<
 
+# Without rlc_all=1, only the RLC headers listed in software/rlc/ci-data.txt are generated
+RLC_CI_DATA := $(addprefix $(SOFTWARE_DIR)/rlc/, \
+                 $(shell grep -v -e '^[[:space:]]*\#' $(SOFTWARE_DIR)/rlc/ci-data.txt))
+ifeq ($(rlc_all),1)
+GEN_DATA := $(ALL_GEN_DATA)
+else
+GEN_DATA := $(filter-out $(SOFTWARE_DIR)/rlc/%,$(ALL_GEN_DATA)) $(RLC_CI_DATA)
+endif
+
 .PHONY: gen-data
-gen-data: $(ALL_GEN_DATA)
+gen-data: $(GEN_DATA)
 
 # Clean targets, used to delete generated files
 .PHONY: clean.data
@@ -507,6 +525,8 @@ SW_CMAKE_FLAGS = \
   -DPYTHON=${PYTHON} \
   -DBUILD_TESTS=ON \
   -DNUM_SCALAR_PER_CORE=$(num_scalar_per_core) \
+  -DSPATZ_DUAL_THREAD=$(spatz_dual_thread) \
+  -DRLC_ALL=$(rlc_all) \
   -DL2_CHANNEL=$(l2_channel) \
   -DL2_INTERLEAVE=$(l2_interleave) \
   -DL2_BANK_WIDTH=$(l2_bank_width) \

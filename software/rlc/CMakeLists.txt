@@ -13,12 +13,79 @@
 # Binaries of this group are named rlc-<name> instead of test-<name>.
 set(SNITCH_TEST_BIN_PREFIX "rlc-")
 
+# ---------------------------------------------------------------------------
+# CI regressions (.gitlab-ci.yml): always built.
+# ---------------------------------------------------------------------------
+add_spatz_test_threeParam(multi_producer_single_consumer_double_linked_list multi_producer_single_consumer_double_linked_list/main.c 1 1350 10)
+
+# Segmentation under test. The K4/G8192 payload check passed on RTL but
+# reported segments=0: four 1360 B SDUs fit inside one 8192 B grant, so the
+# whole SI / SO / partial-cursor / cross-grant-so_next path never ran. At
+# G1024 a 1360 B SDU cannot fit any grant whole, so every SDU must split and
+# so_next chaining becomes the thing under test.
+add_snitch_test(multi_producer_single_consumer_double_linked_list_M1_N1350_K4_P2_C2_am_G1024_tbchk
+                multi_producer_single_consumer_double_linked_list/main.c)
+target_link_libraries(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_producer_single_consumer_double_linked_list_M1_N1350_K4_P2_C2_am_G1024_tbchk
+                      benchmark spin_lock mcs_lock ${SNITCH_RUNTIME})
+target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_producer_single_consumer_double_linked_list_M1_N1350_K4_P2_C2_am_G1024_tbchk PUBLIC
+    DATAHEADER="data/data_1_1350_4.h"
+    PRODUCER_CORE_NUM=2 CONSUMER_CORE_NUM=2
+    RLC_TB_MODE=1 RLC_GRANT_BYTES=1024 RLC_SELF_CHECK=1)
+
+# ---------------------------------------------------------------------------
+# Uplink (RLC_UL_MODE=1): receive -> scan -> reassemble -> deliver.
+#
+# The consumer set runs uplink slots instead of downlink assembly, so these are
+# a separate ELF rather than a flag on the DL tests. The C1/C2/C3 ladder is the
+# measurement that matters: the scan is serial by construction (an AMD header
+# is 3 or 5 bytes depending on SI, so PDU i+1's offset needs PDU i parsed),
+# reassembly is not, and the ratio bounds what more cores can buy. Consumers
+# stay inside one tile because the TB arena is above the l1d_addr boundary and
+# therefore tile-private.
+# ---------------------------------------------------------------------------
+macro(add_rlc_ul name source dataheader prod cons exec tc tb suffix)
+  add_snitch_test(${name}_P${prod}_C${cons}_ul_${suffix} ${source})
+  target_link_libraries(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}${name}_P${prod}_C${cons}_ul_${suffix}
+                        benchmark spin_lock mcs_lock ${SNITCH_RUNTIME})
+  target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}${name}_P${prod}_C${cons}_ul_${suffix} PUBLIC
+      DATAHEADER="${dataheader}"
+      PRODUCER_CORE_NUM=${prod} CONSUMER_CORE_NUM=${cons}
+      RLC_UL_MODE=1 RLC_UL_EXEC=${exec} RLC_UL_TC=${tc} RLC_UL_TB_BYTES=${tb}
+      RLC_SELF_CHECK=1)
+endmacro()
+
+# CI regression size: tc1_smallblk cut to 256 SDUs (~20 blocks, still segmenting at every block
+# boundary), so the uplink path and its end-of-run check run in a few minutes on RTL.
+add_rlc_ul(multi_producer_single_consumer_double_linked_list
+           multi_producer_single_consumer_double_linked_list/main.c
+           "data/data_1_1350_100_p1c3.h" 1 3 0 1 2048 ci)
+target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_producer_single_consumer_double_linked_list_P1_C3_ul_ci PUBLIC
+    RLC_UL_SDUS=256)
+
+# Without RLC_ALL, make generates only the data headers listed in ci-data.txt, so every test
+# defined above (the CI block) must use one of them.
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/ci-data.txt RLC_CI_DATA REGEX "^[^#]")
+get_directory_property(ci_targets BUILDSYSTEM_TARGETS)
+foreach(ci_target ${ci_targets})
+  get_target_property(ci_defs ${ci_target} COMPILE_DEFINITIONS)
+  if ("${ci_defs}" MATCHES "DATAHEADER=\"([^\"]*)\"")
+    set(ci_header multi_producer_single_consumer_double_linked_list/${CMAKE_MATCH_1})
+    if (NOT ci_header IN_LIST RLC_CI_DATA)
+      message(FATAL_ERROR "RLC CI test ${ci_target} uses ${ci_header}, which is missing from ci-data.txt")
+    endif()
+  endif()
+endforeach()
+
+# The other RLC tests are only built with RLC_ALL (make sw rlc_all=1).
+if (NOT RLC_ALL)
+  return()
+endif()
+
 # add_snitch_test(multi_producer_single_consumer_double_linked_list multi_producer_single_consumer_double_linked_list/main.c)
 # add_spatz_test_threeParam(multi_producer_single_consumer_double_linked_list multi_producer_single_consumer_double_linked_list/main.c 1 1350 1000)
 # add_spatz_test_threeParam(multi_producer_single_consumer_double_linked_list multi_producer_single_consumer_double_linked_list/main.c 1 2044 100)
 add_spatz_test_threeParam(multi_producer_single_consumer_double_linked_list multi_producer_single_consumer_double_linked_list/main.c 1 1350 300)
 add_spatz_test_threeParam(multi_producer_single_consumer_double_linked_list multi_producer_single_consumer_double_linked_list/main.c 1 1350 100)
-add_spatz_test_threeParam(multi_producer_single_consumer_double_linked_list multi_producer_single_consumer_double_linked_list/main.c 1 1350 10)
 # TC2 multi-user peak rate: 48 UEs, 800 B packets (data_48_800_*.h)
 add_spatz_test_threeParam(multi_producer_single_consumer_double_linked_list multi_producer_single_consumer_double_linked_list/main.c 48 800 300)
 add_spatz_test_threeParam(multi_producer_single_consumer_double_linked_list multi_producer_single_consumer_double_linked_list/main.c 48 800 1000)
@@ -333,20 +400,6 @@ target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_p
     PRODUCER_CORE_NUM=2 CONSUMER_CORE_NUM=2
     RLC_TB_MODE=1 RLC_GRANT_BYTES=8192 RLC_SELF_CHECK=1)
 
-# Segmentation under test. The K4/G8192 payload check passed on RTL but
-# reported segments=0: four 1360 B SDUs fit inside one 8192 B grant, so the
-# whole SI / SO / partial-cursor / cross-grant-so_next path never ran. At
-# G1024 a 1360 B SDU cannot fit any grant whole, so every SDU must split and
-# so_next chaining becomes the thing under test.
-add_snitch_test(multi_producer_single_consumer_double_linked_list_M1_N1350_K4_P2_C2_am_G1024_tbchk
-                multi_producer_single_consumer_double_linked_list/main.c)
-target_link_libraries(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_producer_single_consumer_double_linked_list_M1_N1350_K4_P2_C2_am_G1024_tbchk
-                      benchmark spin_lock mcs_lock ${SNITCH_RUNTIME})
-target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_producer_single_consumer_double_linked_list_M1_N1350_K4_P2_C2_am_G1024_tbchk PUBLIC
-    DATAHEADER="data/data_1_1350_4.h"
-    PRODUCER_CORE_NUM=2 CONSUMER_CORE_NUM=2
-    RLC_TB_MODE=1 RLC_GRANT_BYTES=1024 RLC_SELF_CHECK=1)
-
 # Mirror arm: can a PASSING rung be BROKEN by layout? The M16 arm tested only
 # whether a failure can be rescued. For an address-dependent corruption those
 # are different questions, and only this one probes whether M32's success is a
@@ -483,28 +536,6 @@ foreach(M 8 16 24 32)
       RLC_TB_MODE=1 RLC_GRANT_BYTES=8192 RLC_SELF_CHECK=1 RLC_DL_COPY_SCALAR=1)
 endforeach()
 
-# ---------------------------------------------------------------------------
-# Uplink (RLC_UL_MODE=1): receive -> scan -> reassemble -> deliver.
-#
-# The consumer set runs uplink slots instead of downlink assembly, so these are
-# a separate ELF rather than a flag on the DL tests. The C1/C2/C3 ladder is the
-# measurement that matters: the scan is serial by construction (an AMD header
-# is 3 or 5 bytes depending on SI, so PDU i+1's offset needs PDU i parsed),
-# reassembly is not, and the ratio bounds what more cores can buy. Consumers
-# stay inside one tile because the TB arena is above the l1d_addr boundary and
-# therefore tile-private.
-# ---------------------------------------------------------------------------
-macro(add_rlc_ul name source dataheader prod cons exec tc tb suffix)
-  add_snitch_test(${name}_P${prod}_C${cons}_ul_${suffix} ${source})
-  target_link_libraries(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}${name}_P${prod}_C${cons}_ul_${suffix}
-                        benchmark spin_lock mcs_lock ${SNITCH_RUNTIME})
-  target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}${name}_P${prod}_C${cons}_ul_${suffix} PUBLIC
-      DATAHEADER="${dataheader}"
-      PRODUCER_CORE_NUM=${prod} CONSUMER_CORE_NUM=${cons}
-      RLC_UL_MODE=1 RLC_UL_EXEC=${exec} RLC_UL_TC=${tc} RLC_UL_TB_BYTES=${tb}
-      RLC_SELF_CHECK=1)
-endmacro()
-
 # TC1 consumer ladder at the DOCUMENTED uplink profile: 160 B PDUs, 1 Gbps,
 # 400 slots/s -> 312,500 B and 1953 SDUs per slot. Each 8 KB block carries ~49
 # PDUs and segments at the boundary, so the serial header walk is measured on
@@ -531,14 +562,6 @@ add_rlc_ul(multi_producer_single_consumer_double_linked_list
            multi_producer_single_consumer_double_linked_list/main.c
            "data/data_1_1350_100_p1c3.h" 1 3 0 1 2048 tc1_smallblk)
 
-# CI regression size: tc1_smallblk cut to 256 SDUs (~20 blocks, still segmenting at every block
-# boundary), so the uplink path and its end-of-run check run in a few minutes on RTL.
-add_rlc_ul(multi_producer_single_consumer_double_linked_list
-           multi_producer_single_consumer_double_linked_list/main.c
-           "data/data_1_1350_100_p1c3.h" 1 3 0 1 2048 ci)
-target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_producer_single_consumer_double_linked_list_P1_C3_ul_ci PUBLIC
-    RLC_UL_SDUS=256)
-
 # Same cases with the bitmap work queue (RLC_AM_WORKQ=1), so the scan-free path
 # can be diffed against the plain one rather than replacing it.
 add_spatz_test_rlc_am_wq(multi_producer_single_consumer_double_linked_list multi_producer_single_consumer_double_linked_list/main.c 1 1350 100 2 4 8192 1)
@@ -553,3 +576,20 @@ add_spatz_test_rlc(multi_producer_single_consumer_double_linked_list multi_produ
 add_snitch_test(multi_producer_single_consumer_double_linked_list_M48_N800_K300_sc multi_producer_single_consumer_double_linked_list/main.c)
 target_link_libraries(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_producer_single_consumer_double_linked_list_M48_N800_K300_sc benchmark spin_lock mcs_lock ${SNITCH_RUNTIME})
 target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}multi_producer_single_consumer_double_linked_list_M48_N800_K300_sc PUBLIC DATAHEADER="data/data_48_800_300.h" RLC_SELF_CHECK=1)
+
+# --- Dual-scalar comparison (twice the scalar harts per Spatz) ---------------
+# Core ids in the headers are hart ids: on a dual-scalar build harts 2c and 2c+1 share Spatz c.
+# Same Spatz count on both configs: p2c2 on cachepool_fpu_4g (4 cores) against p4c4i on
+# cachepool_dual_fpu_4g (8 harts, 4 Spatz; a producer and a consumer on every Spatz). Payload
+# and SN self-check on (after the timed region).
+macro(add_rlc_dual layout param1 param2 param3)
+    set(target_name ${RLC_T}_M${param1}_N${param2}_K${param3}_${layout}_dual)
+    add_snitch_test(${target_name} ${RLC_T}/main.c)
+    target_link_libraries(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}${target_name} benchmark spin_lock mcs_lock ${SNITCH_RUNTIME})
+    target_compile_definitions(${SNITCH_TEST_BIN_PREFIX}${SNITCH_TEST_PREFIX}${target_name} PUBLIC
+        DATAHEADER="data/data_${param1}_${param2}_${param3}_${layout}.h" RLC_SELF_CHECK=1 ${ARGN})
+endmacro()
+foreach(rlc_layout p2c2 p4c4i)
+    add_rlc_dual(${rlc_layout} 48 800 300)
+    add_rlc_dual(${rlc_layout} 1 1350 100)
+endforeach()

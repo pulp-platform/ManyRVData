@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include "printf.h"
 #include "encoding.h"
+#include "rlc_wd.h"
 
 // Enable debug printf
 // #define DEBUG_PRINTF                printf

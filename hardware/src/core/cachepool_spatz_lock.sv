@@ -48,6 +48,8 @@ module cachepool_spatz_lock
   input  logic                           spatz_lsu_issue_fire_i,
   input  logic                    [1:0]  spatz_mem_finished_i,
   input  logic                           spatz_st_rsp_done_i,
+  // Spatz has an instruction buffered or executing; the VRF mode only switches once it is idle.
+  input  logic                           spatz_busy_i,
 
   // Offload buffered in a host's request cut, not yet seen by Spatz.
   input  logic            [NumHosts-1:0] acc_pending_i,
@@ -113,7 +115,8 @@ module cachepool_spatz_lock
   assign waiting_o       = (lock_q == AcqWait) || (lock_q == RelWait);
   assign owner_active_o  = (lock_q == Locked) || (lock_q == RelWait);
 
-  assign drain_done = (outstanding_q == '0) && (lsu_outstanding_q == '0) && spatz_st_rsp_done_i;
+  assign drain_done = (outstanding_q == '0) && (lsu_outstanding_q == '0) && spatz_st_rsp_done_i &&
+                      !spatz_busy_i;
 
   `ASSERT(NoOutstandingUnderflow, rsp_fire_i |-> (outstanding_q != '0))
   // Checked against the net balance for this cycle, not the pre-update register alone:

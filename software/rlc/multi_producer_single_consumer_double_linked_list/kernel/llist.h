@@ -71,7 +71,9 @@ spinlock_t sent_llist_lock __attribute__((section(".data")));
    are declared in rlc.h, where NUM_USERS is visible. */
 
 static inline void spin_lock(spinlock_t *lock, int cycle) {
+    RLC_WD(RLC_WD_SPIN, lock, 0);
     while (__sync_lock_test_and_set(lock, 1)) { delay(cycle);}
+    RLC_WD(RLC_WD_SPIN, lock, 1);
 }
 
 static inline void spin_unlock(volatile int *lock, int cycle) {

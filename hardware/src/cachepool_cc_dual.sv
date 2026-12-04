@@ -130,6 +130,8 @@ module cachepool_cc_dual
   `REQRSP_TYPEDEF_ALL(reqrsp, addr_t, data_t, strb_t, tcdm_user_t)
 
   logic owner_id, locked, waiting, owner_active;
+  // Host whose request is offered to Spatz (its thread in the dual-thread VRF layout)
+  logic issue_host;
   logic req_fire, rsp_fire;
   assign owner_id_o = owner_id;
 
@@ -145,14 +147,37 @@ module cachepool_cc_dual
   acc_rsp_t       [1:0] acc_snitch_prsp;
   logic           [1:0] acc_snitch_pvalid, acc_snitch_pready;
 
+  // Each core owns an FPU sequencer (scalar FP registers, FP loads/stores) between its offload
+  // demux and acc_mux; mux_acc_* is its acc_mux side
+  acc_issue_req_t [1:0] seq_acc_req;
+  acc_req_mode_t  [1:0] mux_acc_req;
+  acc_issue_rsp_t [1:0] mux_acc_rsp;
+  logic           [1:0] mux_acc_qvalid, mux_acc_qready;
+  acc_rsp_t       [1:0] mux_acc_prsp;
+  logic           [1:0] mux_acc_pvalid, mux_acc_pready;
+  // The head offered to acc_mux is a vector load/store (for the thread picker)
+  logic           [1:0] mux_acc_is_vlsu;
+  dreq_t          [1:0] fp_lsu_req_h;
+  drsp_t          [1:0] fp_lsu_rsp_h;
+  logic           [1:0] fp_lsu_fin_h, fp_lsu_str_fin_h;
+  // Memory ops finished per core: {Spatz vector (routed by acc_mux), own FPU sequencer}
+  logic      [1:0][1:0] cut_mem_fin_h, cut_mem_str_fin_h;
+
   fpnew_pkg::roundmode_e [1:0] fpu_rnd_mode_h;
   fpnew_pkg::fmt_mode_t  [1:0] fpu_fmt_mode_h;
-  fpnew_pkg::status_t          fpu_status;
+  // FP exception flags per Spatz thread; without dual thread one entry, seen by both harts
+  fpnew_pkg::status_t    [cachepool_pkg::SpatzDualThread:0] fpu_status;
 
   // Spatz's raw LSU-consistency signals; acc_mux demuxes these to the issuing host.
   logic [1:0] spatz_mem_finished;
   logic [1:0] spatz_mem_str_finished;
   logic       spatz_st_rsp_done;
+  // Thread of the finished VLSU instruction, and of the Spatz response
+  logic       spatz_mem_fin_thid;
+  logic       spatz_rsp_thid;
+  // A new VLSU / VFU instruction would be accepted by its unit right away
+  logic       spatz_vlsu_ready, spatz_vfu_ready;
+  logic       spatz_busy;
 
   logic [1:0][1:0] acc_mem_finished_h;
   logic [1:0][1:0] acc_mem_str_finished_h;
@@ -167,6 +192,17 @@ module cachepool_cc_dual
   logic [1:0][1:0]       snitch_mem_str_finished_h;
   logic [1:0]            snitch_st_rsp_done_h;
   logic [1:0]            acc_pending;
+
+  // Per host: offload request cut output, the core's mul/div unit next to Spatz, and the
+  // responses to the core (mul/div and acc_mux merged)
+  logic            [1:0] cut_qvalid, cut_qready;
+  acc_issue_rsp_t  [1:0] cut_qrsp;
+  logic            [1:0] muldiv_sel;
+  logic            [1:0] muldiv_qvalid, muldiv_qready;
+  acc_rsp_t        [1:0] muldiv_rsp;
+  logic            [1:0] muldiv_pvalid, muldiv_pready;
+  acc_rsp_t        [1:0] snitch_acc_prsp;
+  logic            [1:0] snitch_acc_pvalid, snitch_acc_pready;
 
   for (genvar h = 0; h < 2; h++) begin : gen_snitch
     snitch #(
@@ -213,9 +249,9 @@ module cachepool_cc_dual
       .acc_qrsp_i            (snitch_acc_rsp[h]           ),
       .acc_qvalid_o          (snitch_acc_qvalid[h]        ),
       .acc_qready_i          (snitch_acc_qready[h]        ),
-      .acc_prsp_i            (acc_snitch_prsp[h]          ),
-      .acc_pvalid_i          (acc_snitch_pvalid[h]        ),
-      .acc_pready_o          (acc_snitch_pready[h]        ),
+      .acc_prsp_i            (snitch_acc_prsp[h]          ),
+      .acc_pvalid_i          (snitch_acc_pvalid[h]        ),
+      .acc_pready_o          (snitch_acc_pready[h]        ),
       .acc_mem_finished_i    (snitch_mem_finished_h[h]    ),
       .acc_mem_str_finished_i(snitch_mem_str_finished_h[h]),
       .acc_st_rsp_done_i     (snitch_st_rsp_done_h[h]     ),
@@ -229,11 +265,11 @@ module cachepool_cc_dual
       .ptw_is_4mega_i        (hive_rsp_i[h].ptw_is_4mega  ),
       .fpu_rnd_mode_o        (fpu_rnd_mode_h[h]           ),
       .fpu_fmt_mode_o        (fpu_fmt_mode_h[h]           ),
-      .fpu_status_i          (fpu_status                  ),
+      .fpu_status_i          (fpu_status[cachepool_pkg::SpatzDualThread ? h : 0]),
       .core_events_o         (/* unused */                )
     );
 
-    // There is no shared muldiv in this configuration
+    // The mul/div unit is per core, the hive one is unused
     assign hive_req_o[h].acc_qvalid = 1'b0;
     assign hive_req_o[h].acc_pready = 1'b0;
     assign hive_req_o[h].acc_req    = '0;
@@ -245,9 +281,10 @@ module cachepool_cc_dual
     };
 
     cachepool_acc_cut #(
-      .acc_issue_req_t ( acc_req_mode_t      ),
-      .acc_issue_rsp_t ( acc_issue_rsp_t     ),
-      .Bypass          ( !RegisterOffloadReq )
+      .acc_issue_req_t ( acc_req_mode_t                   ),
+      .acc_issue_rsp_t ( acc_issue_rsp_t                  ),
+      .Bypass          ( !RegisterOffloadReq              ),
+      .Depth           ( cachepool_pkg::SpatzOffloadDepth )
     ) i_acc_cut (
       .clk_i,
       .rst_ni,
@@ -259,13 +296,126 @@ module cachepool_cc_dual
       .snitch_mem_str_finished_o ( snitch_mem_str_finished_h[h] ),
       .snitch_st_rsp_done_o      ( snitch_st_rsp_done_h[h]      ),
       .spatz_qreq_o              ( acc_snitch_req[h]            ),
-      .spatz_qvalid_o            ( acc_snitch_qvalid[h]         ),
-      .spatz_qready_i            ( acc_snitch_qready[h]         ),
-      .spatz_qrsp_i              ( acc_snitch_rsp[h]            ),
-      .spatz_mem_finished_i      ( acc_mem_finished_h[h]        ),
-      .spatz_mem_str_finished_i  ( acc_mem_str_finished_h[h]    ),
+      .spatz_qvalid_o            ( cut_qvalid[h]                ),
+      .spatz_qready_i            ( cut_qready[h]                ),
+      .spatz_qrsp_i              ( cut_qrsp[h]                  ),
+      .spatz_mem_finished_i      ( cut_mem_fin_h[h]             ),
+      .spatz_mem_str_finished_i  ( cut_mem_str_fin_h[h]         ),
       .spatz_st_rsp_done_i       ( acc_st_rsp_done_h[h]         ),
       .pending_o                 ( acc_pending[h]               )
+    );
+
+    // Offloads leaving the cut go to the core's own mul/div unit or to the shared Spatz
+    assign muldiv_sel[h] = (acc_snitch_req[h].req.addr == snitch_pkg::IPU);
+
+    stream_demux #(
+      .N_OUP ( 2 )
+    ) i_acc_demux (
+      .inp_valid_i ( cut_qvalid[h]                            ),
+      .inp_ready_o ( cut_qready[h]                            ),
+      .oup_sel_i   ( muldiv_sel[h]                            ),
+      .oup_valid_o ( {muldiv_qvalid[h], acc_snitch_qvalid[h]} ),
+      .oup_ready_i ( {muldiv_qready[h], acc_snitch_qready[h]} )
+    );
+
+    // A mul/div is neither a Spatz memory op nor a Spatz writeback
+    always_comb begin
+      cut_qrsp[h] = acc_snitch_rsp[h];
+      if (muldiv_sel[h]) begin
+        cut_qrsp[h].loadstore = 1'b0;
+        cut_qrsp[h].writeback = 1'b0;
+      end
+    end
+
+    cachepool_muldiv #(
+      .DataWidth       ( DataWidth       ),
+      .acc_issue_req_t ( acc_issue_req_t ),
+      .acc_rsp_t       ( acc_rsp_t       )
+    ) i_muldiv (
+      .clk_i,
+      .rst_ni,
+      .acc_req_i       ( acc_snitch_req[h].req ),
+      .acc_req_valid_i ( muldiv_qvalid[h]      ),
+      .acc_req_ready_o ( muldiv_qready[h]      ),
+      .acc_rsp_o       ( muldiv_rsp[h]         ),
+      .acc_rsp_valid_o ( muldiv_pvalid[h]      ),
+      .acc_rsp_ready_i ( muldiv_pready[h]      )
+    );
+
+    if (spatz_pkg::FPU) begin : gen_fpu_sequencer
+      spatz_fpu_sequencer #(
+        .dreq_t             ( dreq_t                   ),
+        .drsp_t             ( drsp_t                   ),
+        .spatz_issue_req_t  ( acc_issue_req_t          ),
+        .spatz_issue_rsp_t  ( acc_issue_rsp_t          ),
+        .spatz_rsp_t        ( acc_rsp_t                ),
+        .NumOutstandingLoads( NumSpatzOutstandingLoads )
+      ) i_fpu_sequencer (
+        .clk_i,
+        .rst_ni,
+        // Core side
+        .issue_req_i              ( acc_snitch_req[h].req        ),
+        .issue_valid_i            ( acc_snitch_qvalid[h]         ),
+        .issue_ready_o            ( acc_snitch_qready[h]         ),
+        .issue_rsp_o              ( acc_snitch_rsp[h]            ),
+        .resp_o                   ( acc_snitch_prsp[h]           ),
+        .resp_valid_o             ( acc_snitch_pvalid[h]         ),
+        .resp_ready_i             ( acc_snitch_pready[h]         ),
+        // acc_mux side
+        .issue_req_o              ( seq_acc_req[h]               ),
+        .issue_valid_o            ( mux_acc_qvalid[h]            ),
+        .issue_ready_i            ( mux_acc_qready[h]            ),
+        .issue_rsp_i              ( mux_acc_rsp[h]               ),
+        .issue_is_vlsu_o          ( mux_acc_is_vlsu[h]           ),
+        .resp_i                   ( mux_acc_prsp[h]              ),
+        .resp_valid_i             ( mux_acc_pvalid[h]            ),
+        .resp_ready_o             ( mux_acc_pready[h]            ),
+        // FP memory interface, on the core's own crossbar port
+        .fp_lsu_mem_req_o         ( fp_lsu_req_h[h]              ),
+        .fp_lsu_mem_rsp_i         ( fp_lsu_rsp_h[h]              ),
+        .fp_lsu_mem_finished_o    ( fp_lsu_fin_h[h]              ),
+        .fp_lsu_mem_str_finished_o( fp_lsu_str_fin_h[h]          ),
+        // This core's Spatz vector memory ops
+        .spatz_mem_finished_i     ( acc_mem_finished_h[h][1]     ),
+        .spatz_mem_str_finished_i ( acc_mem_str_finished_h[h][1] )
+      );
+    end else begin : gen_no_fpu_sequencer
+      assign seq_acc_req[h]       = acc_snitch_req[h].req;
+      assign mux_acc_qvalid[h]    = acc_snitch_qvalid[h];
+      assign acc_snitch_qready[h] = mux_acc_qready[h];
+      assign acc_snitch_rsp[h]    = mux_acc_rsp[h];
+      assign acc_snitch_prsp[h]   = mux_acc_prsp[h];
+      assign acc_snitch_pvalid[h] = mux_acc_pvalid[h];
+      assign mux_acc_pready[h]    = acc_snitch_pready[h];
+      assign mux_acc_is_vlsu[h]   = 1'b0;
+      assign fp_lsu_req_h[h]      = '0;
+      assign fp_lsu_fin_h[h]      = 1'b0;
+      assign fp_lsu_str_fin_h[h]  = 1'b0;
+    end
+
+    assign cut_mem_fin_h[h]     = {acc_mem_finished_h[h][1], fp_lsu_fin_h[h]};
+    assign cut_mem_str_fin_h[h] = {acc_mem_str_finished_h[h][1], fp_lsu_str_fin_h[h]};
+
+    // The FPU mode travels with the request to Spatz
+    assign mux_acc_req[h] = '{
+      req:      seq_acc_req[h],
+      rnd_mode: acc_snitch_req[h].rnd_mode,
+      fmt_mode: acc_snitch_req[h].fmt_mode
+    };
+
+    // Results of the mul/div unit and Spatz (routed by acc_mux) share the core's response port
+    stream_arbiter #(
+      .DATA_T ( acc_rsp_t ),
+      .N_INP  ( 2         )
+    ) i_acc_rsp_arbiter (
+      .clk_i,
+      .rst_ni,
+      .inp_data_i  ( {muldiv_rsp[h], acc_snitch_prsp[h]}      ),
+      .inp_valid_i ( {muldiv_pvalid[h], acc_snitch_pvalid[h]} ),
+      .inp_ready_o ( {muldiv_pready[h], acc_snitch_pready[h]} ),
+      .oup_data_o  ( snitch_acc_prsp[h]                       ),
+      .oup_valid_o ( snitch_acc_pvalid[h]                     ),
+      .oup_ready_i ( snitch_acc_pready[h]                     )
     );
   end
 
@@ -308,6 +458,7 @@ module cachepool_cc_dual
     .spatz_lsu_issue_fire_i         (spatz_lsu_issue_fire),
     .spatz_mem_finished_i           (spatz_mem_finished  ),
     .spatz_st_rsp_done_i            (spatz_st_rsp_done   ),
+    .spatz_busy_i                   (spatz_busy          ),
     .acc_pending_i                  (acc_pending         ),
     .owner_id_o                     (owner_id            ),
     .locked_o                       (locked              ),
@@ -319,9 +470,13 @@ module cachepool_cc_dual
   // Acc mux: real round-robin access to Spatz for both hosts while
   // unlocked, exclusive owner access while locked. See acc_mux.sv.
   acc_mux #(
-    .acc_issue_req_t (acc_req_mode_t ),
-    .acc_issue_rsp_t (acc_issue_rsp_t),
-    .acc_rsp_t       (acc_rsp_t      )
+    .acc_issue_req_t (acc_req_mode_t                ),
+    .acc_issue_rsp_t (acc_issue_rsp_t               ),
+    .acc_rsp_t       (acc_rsp_t                     ),
+    .DualThread      (cachepool_pkg::SpatzDualThread),
+    .PickerMode      (cachepool_pkg::SpatzPicker    ),
+    .Weight0         (cachepool_pkg::SpatzWrrWeight0),
+    .Weight1         (cachepool_pkg::SpatzWrrWeight1)
   ) i_acc_mux (
     .clk_i                   (clk_i                  ),
     .rst_ni                  (rst_ni                 ),
@@ -329,23 +484,29 @@ module cachepool_cc_dual
     .locked_i                (locked                 ),
     .waiting_i               (waiting                ),
     .owner_active_i          (owner_active           ),
-    .acc_snitch_req_i        (acc_snitch_req         ),
-    .acc_snitch_rsp_o        (acc_snitch_rsp         ),
-    .acc_snitch_qvalid_i     (acc_snitch_qvalid      ),
-    .acc_snitch_qready_o     (acc_snitch_qready      ),
-    .acc_snitch_prsp_o       (acc_snitch_prsp        ),
-    .acc_snitch_pvalid_o     (acc_snitch_pvalid      ),
-    .acc_snitch_pready_i     (acc_snitch_pready      ),
+    .acc_snitch_req_i        (mux_acc_req            ),
+    .acc_snitch_rsp_o        (mux_acc_rsp            ),
+    .acc_snitch_qvalid_i     (mux_acc_qvalid         ),
+    .acc_snitch_is_vlsu_i    (mux_acc_is_vlsu        ),
+    .acc_snitch_qready_o     (mux_acc_qready         ),
+    .acc_snitch_prsp_o       (mux_acc_prsp           ),
+    .acc_snitch_pvalid_o     (mux_acc_pvalid         ),
+    .acc_snitch_pready_i     (mux_acc_pready         ),
     .spatz_issue_req_o       (spatz_issue_req        ),
     .spatz_issue_rsp_i       (spatz_issue_rsp        ),
     .spatz_issue_valid_o     (spatz_issue_valid      ),
     .spatz_issue_ready_i     (spatz_issue_ready      ),
+    .spatz_vlsu_ready_i      (spatz_vlsu_ready       ),
+    .spatz_vfu_ready_i       (spatz_vfu_ready        ),
     .spatz_rsp_i             (spatz_rsp              ),
     .spatz_rsp_valid_i       (spatz_rsp_valid        ),
     .spatz_rsp_ready_o       (spatz_rsp_ready        ),
+    .spatz_rsp_thid_i        (spatz_rsp_thid         ),
     .spatz_mem_finished_i    (spatz_mem_finished     ),
+    .spatz_mem_fin_thid_i    (spatz_mem_fin_thid     ),
     .spatz_mem_str_finished_i(spatz_mem_str_finished ),
     .spatz_st_rsp_done_i     (spatz_st_rsp_done      ),
+    .issue_host_o            (issue_host             ),
     .req_fire_o              (req_fire               ),
     .rsp_fire_o              (rsp_fire               ),
     .acc_mem_finished_o      (acc_mem_finished_h     ),
@@ -354,9 +515,6 @@ module cachepool_cc_dual
   );
 
   // FPU status from Spatz's one FPU broadcasts back to both hosts.
-
-  dreq_t fp_lsu_mem_req;
-  drsp_t fp_lsu_mem_rsp;
 
   tcdm_req_chan_t [NumMemPortsPerSpatz-1:0] spatz_mem_req;
   logic           [NumMemPortsPerSpatz-1:0] spatz_mem_req_valid;
@@ -380,12 +538,17 @@ module cachepool_cc_dual
     .spatz_mem_rsp_t    (tcdm_rsp_chan_t         ),
     .spatz_issue_req_t  (acc_issue_req_t         ),
     .spatz_issue_rsp_t  (acc_issue_rsp_t         ),
-    .spatz_rsp_t        (acc_rsp_t               )
+    .spatz_rsp_t        (acc_rsp_t               ),
+    .DualThread         (cachepool_pkg::SpatzDualThread),
+    .ExtFpuSequencer    (1'b1                    )
   ) i_spatz (
     .clk_i                   (clk_i                 ),
     .rst_ni                  (rst_ni                ),
     .testmode_i              (testmode_i            ),
     .hart_id_i               (hart_id_i[owner_id]   ),
+    // Split VRF while the lock is free; locked (and draining a release) uses the full VRF
+    .dual_mode_i             (!owner_active         ),
+    .issue_thid_i            (issue_host            ),
     .issue_valid_i           (spatz_issue_valid     ),
     .issue_ready_o           (spatz_issue_ready     ),
     .issue_req_i             (spatz_issue_req.req   ),
@@ -393,6 +556,10 @@ module cachepool_cc_dual
     .rsp_valid_o             (spatz_rsp_valid       ),
     .rsp_ready_i             (spatz_rsp_ready       ),
     .rsp_o                   (spatz_rsp             ),
+    .rsp_thid_o              (spatz_rsp_thid        ),
+    .issue_vlsu_ready_o      (spatz_vlsu_ready      ),
+    .issue_vfu_ready_o       (spatz_vfu_ready       ),
+    .busy_o                  (spatz_busy            ),
     .spatz_mem_req_o         (spatz_mem_req         ),
     .spatz_mem_req_valid_o   (spatz_mem_req_valid   ),
     .spatz_mem_req_ready_i   (spatz_mem_req_ready   ),
@@ -401,9 +568,10 @@ module cachepool_cc_dual
     .spatz_mem_rsp_ready_o   (spatz_mem_rsp_ready   ),
     .spatz_mem_finished_o    (spatz_mem_finished    ),
     .spatz_mem_str_finished_o(spatz_mem_str_finished),
+    .spatz_mem_fin_thid_o    (spatz_mem_fin_thid    ),
     .spatz_st_rsp_done_o     (spatz_st_rsp_done     ),
-    .fp_lsu_mem_req_o        (fp_lsu_mem_req        ),
-    .fp_lsu_mem_rsp_i        (fp_lsu_mem_rsp        ),
+    .fp_lsu_mem_req_o        (/* Unused */          ),
+    .fp_lsu_mem_rsp_i        ('0                    ),
     .fpu_rnd_mode_i          (spatz_issue_req.rnd_mode),
     .fpu_fmt_mode_i          (spatz_issue_req.fmt_mode),
     .fpu_status_o            (fpu_status            )
@@ -478,13 +646,8 @@ module cachepool_cc_dual
     logic       write;
   } stack_meta_t;
 
-  drsp_t [1:0] fpu_rsp_per_host;
-
-  assign fp_lsu_mem_rsp = fpu_rsp_per_host[owner_id];
-
   // Per-host signals, hoisted out of gen_host as 2D arrays (indexed [host][...])
   // for debug visibility, rather than living inside separate generate scopes.
-  dreq_t [1:0] fpu_req_gated;
 
   dreq_chan_t [1:0][NrScalarXbarMst-1:0] core_req_chan;
   drsp_chan_t [1:0][NrScalarXbarMst-1:0] core_rsp_chan;
@@ -513,13 +676,6 @@ module cachepool_cc_dual
   tcdm_rsp_t         [1:0] stack_rsp;
 
   for (genvar h = 0; h < 2; h++) begin : gen_host
-    // FPU's request only ever contends on the crossbar matching the current owner.
-    assign fpu_req_gated[h] = '{
-      q      : fp_lsu_mem_req.q,
-      q_valid: fp_lsu_mem_req.q_valid && (owner_id == h[0]),
-      p_ready: fp_lsu_mem_req.p_ready
-    };
-
     assign core_req_chan  [h][SnitchMst] = lock_out_req[h].q;
     assign core_req_valid [h][SnitchMst] = lock_out_req[h].q_valid;
     assign core_rsp_ready [h][SnitchMst] = lock_out_req[h].p_ready;
@@ -529,10 +685,11 @@ module cachepool_cc_dual
       q_ready: core_req_ready [h][SnitchMst]
     };
 
-    assign core_req_chan  [h][FpuMst] = fpu_req_gated[h].q;
-    assign core_req_valid [h][FpuMst] = fpu_req_gated[h].q_valid;
-    assign core_rsp_ready [h][FpuMst] = fpu_req_gated[h].p_ready;
-    assign fpu_rsp_per_host[h] = '{
+    // The core's own FPU sequencer
+    assign core_req_chan  [h][FpuMst] = fp_lsu_req_h[h].q;
+    assign core_req_valid [h][FpuMst] = fp_lsu_req_h[h].q_valid;
+    assign core_rsp_ready [h][FpuMst] = fp_lsu_req_h[h].p_ready;
+    assign fp_lsu_rsp_h[h] = '{
       p      : core_rsp_chan  [h][FpuMst],
       p_valid: core_rsp_valid [h][FpuMst],
       q_ready: core_req_ready [h][FpuMst]
@@ -587,7 +744,7 @@ module cachepool_cc_dual
     );
 
     // TotStack hits get patched with host h's own id regardless of which
-    // master won, since the FPU only ever wins here when already gated to owner_id==h.
+    // master won: both masters (Snitch and its FPU sequencer) belong to host h.
     assign is_totstack[h] = (tcdm_addr_base_i <= mem_req_chan[h][CacheMem].addr)
                           && (mem_req_chan[h][CacheMem].addr < tcdm_addr_base_i + cachepool_pkg::TotStackSize);
 

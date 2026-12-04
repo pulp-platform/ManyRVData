@@ -34,12 +34,15 @@
 #define MCS_CACHELINE 64        // adjust if your L1 line != 64B
 #endif
 
+// Harts that may take an MCS lock: rows of the per-hart binding table, indexed by
+// snrt_cluster_core_idx() (a hart id on dual-scalar builds, two per core). A larger id
+// stops with an error instead of writing past the table.
 #ifndef MCS_MAX_HARTS
-#define MCS_MAX_HARTS 4        // set to your cluster max cores
+#define MCS_MAX_HARTS 16
 #endif
 
 #ifndef MCS_TLS_SLOTS
-#define MCS_TLS_SLOTS MCS_MAX_HARTS*2         // max locks concurrently held per hart
+#define MCS_TLS_SLOTS 4         // max locks concurrently held per hart
 #endif
 
 // ---- RISC-V relax/yield hints ----
