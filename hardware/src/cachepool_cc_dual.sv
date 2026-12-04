@@ -165,7 +165,8 @@ module cachepool_cc_dual
 
   fpnew_pkg::roundmode_e [1:0] fpu_rnd_mode_h;
   fpnew_pkg::fmt_mode_t  [1:0] fpu_fmt_mode_h;
-  fpnew_pkg::status_t          fpu_status;
+  // FP exception flags per Spatz thread; without dual thread one entry, seen by both harts
+  fpnew_pkg::status_t    [cachepool_pkg::SpatzDualThread:0] fpu_status;
 
   // Spatz's raw LSU-consistency signals; acc_mux demuxes these to the issuing host.
   logic [1:0] spatz_mem_finished;
@@ -176,6 +177,7 @@ module cachepool_cc_dual
   logic       spatz_rsp_thid;
   // A new VLSU / VFU instruction would be accepted by its unit right away
   logic       spatz_vlsu_ready, spatz_vfu_ready;
+  logic       spatz_busy;
 
   logic [1:0][1:0] acc_mem_finished_h;
   logic [1:0][1:0] acc_mem_str_finished_h;
@@ -263,7 +265,7 @@ module cachepool_cc_dual
       .ptw_is_4mega_i        (hive_rsp_i[h].ptw_is_4mega  ),
       .fpu_rnd_mode_o        (fpu_rnd_mode_h[h]           ),
       .fpu_fmt_mode_o        (fpu_fmt_mode_h[h]           ),
-      .fpu_status_i          (fpu_status                  ),
+      .fpu_status_i          (fpu_status[cachepool_pkg::SpatzDualThread ? h : 0]),
       .core_events_o         (/* unused */                )
     );
 
@@ -456,6 +458,7 @@ module cachepool_cc_dual
     .spatz_lsu_issue_fire_i         (spatz_lsu_issue_fire),
     .spatz_mem_finished_i           (spatz_mem_finished  ),
     .spatz_st_rsp_done_i            (spatz_st_rsp_done   ),
+    .spatz_busy_i                   (spatz_busy          ),
     .acc_pending_i                  (acc_pending         ),
     .owner_id_o                     (owner_id            ),
     .locked_o                       (locked              ),
@@ -556,6 +559,7 @@ module cachepool_cc_dual
     .rsp_thid_o              (spatz_rsp_thid        ),
     .issue_vlsu_ready_o      (spatz_vlsu_ready      ),
     .issue_vfu_ready_o       (spatz_vfu_ready       ),
+    .busy_o                  (spatz_busy            ),
     .spatz_mem_req_o         (spatz_mem_req         ),
     .spatz_mem_req_valid_o   (spatz_mem_req_valid   ),
     .spatz_mem_req_ready_i   (spatz_mem_req_ready   ),

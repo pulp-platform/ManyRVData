@@ -150,7 +150,7 @@ packages:
     dependencies:
     - tech_cells_generic
   spatz:
-    revision: 1a0cbe0926af253e205c360a3a4a37e39baaf244
+    revision: e4261975934a0ae6f8ad9a6f8ed8cc3031fadd85
     version: null
     source:
       Git: https://github.com/pulp-platform/spatz.git

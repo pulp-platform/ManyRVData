@@ -774,12 +774,9 @@ module cachepool_tile
     // Ports from Spatz can bypass this module
 
     for (genvar j = 0; j < NrTCDMPortsPerCore; j++) begin : gen_cache_amo_connect
-      // The scalar planes (the last NumScalarPerCC, one per hart sharing a CC) share one AMO
-      // unit per controller: its read-modify-write is atomic only against its own input, so two
-      // units in front of one controller let the harts' AMOs to the same word interleave. On
-      // dual-scalar builds tcdm_id_remapper joins the scalar planes on the last one (fresh
-      // req_ids: both harts of a CC carry the same user.core_id) and the other scalar planes'
-      // controller ports stay idle.
+      // All scalar planes (one per hart) share one AMO unit per controller, as its RMW is only
+      // atomic against its own input: tcdm_id_remapper joins them on the last plane (fresh
+      // req_ids, harts share user.core_id) and the other scalar controller ports stay idle.
       if (j >= FirstScalarPlane) begin : gen_amo
         if (j != NrTCDMPortsPerCore - 1) begin : gen_merged_away
           assign cache_req_valid[cb][j] = 1'b0;
