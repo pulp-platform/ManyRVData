@@ -57,7 +57,7 @@ void __attribute__((noinline)) gemv_v32b_m4(float *a, float* b, float* c, int M,
     avl -= vl;
     c_ += vl;
     b_ = b;
-    a_ = a + avl;
+    a_ = a + (M_core - avl);
   } while (avl > 0);
   
 }
@@ -105,7 +105,7 @@ void __attribute__((noinline)) gemv_v16b_m4(__fp16 *a, __fp16* b, __fp16* c, int
     avl -= vl;
     c_ += vl;
     b_ = b;
-    a_ = a + avl;
+    a_ = a + (M_core - avl);
   } while (avl > 0);
   
 }

@@ -124,6 +124,8 @@ int main() {
       }
 
       if (i == 0) {
+        // The check reads C with scalar loads: wait for this core's vector stores first
+        snrt_fence_spatz();
         if (cid < active_cores) {
           error_arr[cid] = verify_rows(imatmul_C_dram, imatmul_result, m_start, m_end, imatmul_l.N);
         }

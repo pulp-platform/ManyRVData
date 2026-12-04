@@ -163,8 +163,8 @@ int main() {
   const uint32_t hid = snrt_cluster_core_idx();
   int fails = 0;
 
-#if SNRT_NUM_SCALAR_PER_CORE != 2
-  if (hid == 0) printf("spatz-dual-thread needs a dual-scalar CC config, skipped\n");
+#if SNRT_NUM_SCALAR_PER_CORE != 2 || !SNRT_SPATZ_DUAL_THREAD
+  if (hid == 0) printf("spatz-dual-thread needs a dual-thread CC config, skipped\n");
   snrt_cluster_hw_barrier();
   return 0;
 #else

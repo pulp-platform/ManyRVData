@@ -173,22 +173,37 @@ int self_check(const pdcp_pkg_t *meta, int size, unsigned int rank, unsigned int
     return nfail;
 }
 
-/* SN check (one core): the SNs in word 0 of an entity's PDUs must be 0 .. n_u - 1 once each,
-   checked through their count, range and sum. Returns the number of entities that fail. */
-static uint32_t sn_cnt[NUM_USERS], sn_sum[NUM_USERS];
+/* SN check (one core): the SNs in word 0 of an entity's PDUs must be 0 .. n_u - 1 once each.
+   Each entity owns n_u bits of one bitmap: an SN out of range or seen twice fails the entity.
+   Returns the number of entities that fail. */
+static uint32_t sn_cnt[NUM_USERS], sn_base[NUM_USERS];
+static uint8_t  sn_bad[NUM_USERS];
+static uint32_t sn_seen[(NUM_PKGS + 31) / 32];
 static int sn_check(const pdcp_pkg_t *meta, int size) {
     int nbad = 0;
-    for (unsigned int u = 0; u < NUM_USERS; u++) sn_cnt[u] = sn_sum[u] = 0;
+    uint32_t base = 0;
+    for (unsigned int u = 0; u < NUM_USERS; u++) sn_cnt[u] = 0;
+    for (int i = 0; i < size; i++) sn_cnt[meta[i].user_id]++;
+    for (unsigned int u = 0; u < NUM_USERS; u++) {
+        sn_base[u] = base;
+        sn_bad[u] = 0;
+        base += sn_cnt[u];
+    }
+    for (unsigned int w = 0; w < (NUM_PKGS + 31) / 32; w++) sn_seen[w] = 0;
     for (int i = 0; i < size; i++) {
         const uint32_t sn = *(const volatile uint32_t *)(uintptr_t)meta[i].tgt_addr;
         const uint32_t u = meta[i].user_id;
-        sn_cnt[u]++;
-        sn_sum[u] += (sn < (uint32_t)size) ? sn : 0x10000u;
+        const uint32_t bit = sn_base[u] + sn;
+        if (sn >= sn_cnt[u] || (sn_seen[bit / 32] >> (bit % 32)) & 1u) {
+            sn_bad[u] = 1;
+        } else {
+            sn_seen[bit / 32] |= 1u << (bit % 32);
+        }
     }
     for (unsigned int u = 0; u < NUM_USERS; u++) {
-        if (sn_sum[u] != sn_cnt[u] * (sn_cnt[u] - 1u) / 2u) {
-            if (nbad++ < 4) printf("[self test] SN FAIL user = %u: %u PDUs, SN sum %u\n",
-                                   u, sn_cnt[u], sn_sum[u]);
+        if (sn_bad[u] && nbad++ < 4) {
+            printf("[self test] SN FAIL user = %u: %u PDUs, an SN out of range or repeated\n",
+                   u, sn_cnt[u]);
         }
     }
     return nbad;

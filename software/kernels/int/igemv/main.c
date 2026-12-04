@@ -41,6 +41,14 @@ int main() {
   const int is_primary = snrt_cluster_is_primary();
 
   const unsigned int m_core = igemv_l.M / num_cores;
+  // The size must give every worker at least one row (e.g. M = 128 does not on 256 VPUs)
+  if (m_core == 0) {
+    if (is_primary && cid == 0) {
+      printf("FATAL: igemv M = %u has fewer rows than the %u workers of this config\n", igemv_l.M,
+             num_cores);
+    }
+    return -1;
+  }
   const uint32_t offset = 31 - __builtin_clz(m_core * sizeof(int32_t));
 
   unsigned int timer_start, timer_end, timer = 0, timer_iter1 = 0;
